@@ -574,6 +574,47 @@ ol.steps code{background:var(--soft);padding:1px 5px;border-radius:4px;font-size
 .mgroup.open .mcaret{transform:rotate(90deg)}
 .mbody{display:none}
 .mgroup.open + .mbody{display:block}
+/* 成长任务：账号行和任务行都用固定列，账号名长短不顶动右侧状态。 */
+.growth-summary{display:flex;align-items:center;gap:10px;flex-wrap:wrap;font-size:12px;color:var(--fg2);margin:2px 0 12px}
+.growth-summary b{color:var(--fg);font-size:13px}
+.growth-summary .sep{width:1px;height:12px;background:var(--line2)}
+.growth-acct{border:1px solid var(--line2);border-radius:var(--r2);margin:8px 0;background:var(--panel)}
+.growth-head{display:grid;grid-template-columns:minmax(0,1fr) 96px;gap:12px;align-items:center;padding:0 12px 0 0}
+.growth-head:hover{background:var(--hover2)}
+.growth-det{min-width:0;width:100%}
+.growth-det>summary{position:relative;list-style:none;cursor:pointer;padding:11px 14px 11px 28px;display:grid;grid-template-columns:minmax(0,1fr) 190px;gap:16px;align-items:center;font-size:12px;min-width:0;width:100%;box-sizing:border-box}
+.growth-det>summary::-webkit-details-marker{display:none}
+.growth-det>summary::before{content:"\25B8";position:absolute;left:11px;top:50%;color:var(--fg3);font-size:10px;transform:translateY(-50%)}
+.growth-det[open]>summary::before{content:"\25BE"}
+.growth-name{grid-column:1;grid-row:1;justify-self:start;width:100%;min-width:0;display:flex;flex-direction:column;gap:2px}
+.growth-name .n{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:600;color:var(--fg)}
+.growth-name .u{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:11px;color:var(--fg3);font-variant-numeric:tabular-nums}
+.growth-count{grid-column:2;grid-row:1;justify-self:end;display:flex;align-items:center;gap:14px;white-space:nowrap;color:var(--fg2);font-variant-numeric:tabular-nums}
+.growth-count span{display:inline-flex;align-items:baseline;gap:4px}
+.growth-count b{font-size:15px;line-height:1;color:var(--fg);font-weight:600}
+.growth-count .done b{color:var(--acc-fg)}
+.growth-count .todo b{color:var(--warn-fg)}
+.growth-act{justify-self:end}
+.growth-tasks{border-top:1px solid var(--line2);padding:3px 12px 8px}
+.growth-task{display:grid;grid-template-columns:minmax(0,1fr) 72px 96px 84px;gap:12px;align-items:center;padding:8px 0;border-bottom:1px solid var(--line2);font-size:12px}
+.growth-task:last-child{border-bottom:0}
+.growth-task-main{min-width:0}
+.growth-task .tn{font-weight:500;color:var(--fg);overflow-wrap:anywhere}
+.growth-task .td{font-size:11px;color:var(--fg3);margin-top:2px;overflow-wrap:anywhere}
+.growth-task .prog{text-align:right;white-space:nowrap;color:var(--fg2);font-variant-numeric:tabular-nums}
+.growth-task .act{text-align:right;white-space:nowrap;color:var(--fg3)}
+.growth-task .act.run{color:var(--acc-fg)}
+.growth-task .act.claim{color:var(--warn-fg)}
+.growth-task-op{justify-self:end}
+.growth-empty{padding:10px 12px;color:var(--fg3);font-size:12px}
+@media(max-width:760px){
+  .growth-head{grid-template-columns:minmax(0,1fr) 88px;gap:8px;padding-right:8px}
+  .growth-det>summary{grid-template-columns:minmax(0,1fr) 148px;gap:8px;padding:9px 8px 9px 25px}
+  .growth-count{gap:9px}
+  .growth-count b{font-size:14px}
+  .growth-task{grid-template-columns:minmax(0,1fr) 64px 84px 76px;gap:8px}
+  .growth-task .td{display:none}
+}
 /* 折叠卡片（Codex / ZCode 一键接入）：open 类挂在 .card.fold 自己身上，
    语义与 .mgroup.open 完全一致，只是不依赖「相邻兄弟」这个选择器。 */
 .card.fold > .mbody{display:none}
@@ -794,7 +835,7 @@ const S = {
   credits: null, creditsBusy: false, creditsPolls: 0,
   codex: null, codexPlan: null, codexModel: "", codexDetachPlan: null,
   zcode: null, zcodePlan: null, zcodeShowAll: false, zcodeForm: null, zcodeSel: {}, keyReveal: false, cardOpen: loadCardOpen(),
-  stats: null, statsRange: "7d", statsSort: { key: "requests", dir: -1 }, statsAt: null, schedule: null, modeldead: null, selftest: null,
+  stats: null, statsRange: "7d", statsSort: { key: "requests", dir: -1 }, statsAt: null, schedule: null, modeldead: null, selftest: null, growth: null, growthBusy: false, growthAccountBusy: "",
   theme: localStorage.getItem("f2a_theme") || "",
   scan: null, scanTimer: null,
   floatwin: null, floatBusy: false,
@@ -2703,6 +2744,21 @@ function viewOutput(){
       };
       return head + '<div class="mbody">' + ent.map(rowOf).join("") + unent.map(rowOf).join("") + '</div>';
     }).join("");
+    // 某个来源有健康账号、但模型目录没拉到时，不能让它整组静默消失。否则页面只剩
+    // 两家有目录的来源，用户会误以为号池里没这家账号（OpenCode 401 / VPN 抖动都踩过）。
+    var presentProducers = {};
+    order.forEach(function(pk){ presentProducers[pk.split("/")[0]] = 1; });
+    var missingSources = ((S.status && S.status.producer_totals) || []).filter(function(x){
+      return x && x.servable && Number(x.total) > 0 && !presentProducers[x.producer];
+    });
+    if (missingSources.length){
+      rows += missingSources.map(function(x){
+        return '<div class="mgroup"><span><b>' + esc(x.name || producerName(x.producer)) +
+          '</b> · 模型目录不可用</span><span class="hint" style="margin:0">' +
+          fmtInt(x.total) + ' 个账号 · 未拿到上游模型表</span></div>' +
+          '<div class="mbody"><div class="empty">这家来源的账号还在号池里，但网关这次没拉到模型目录（常见是凭据失效或网络抖动）。修好后点「立即同步上游」即可恢复。</div></div>';
+      }).join("");
+    }
     var prodOpts = ['<option value="all"' + (S.mfProducer === "all" ? " selected" : "") + '>全部来源</option>'];
     order.forEach(function(pk){
       prodOpts.push('<option value="' + esc(pk) + '"' + (S.mfProducer === pk ? " selected" : "") + '>' +
@@ -2749,6 +2805,12 @@ function viewOutput(){
   var clientNote = servable.length
     ? "承接流量的客户端：" + servable.map(function(x){ return (x.name || producerName(x.producer)) + "（" + x.total + " 号）"; }).join("、")
     : "当前没有已接入上游反代的客户端，上游模型表拉不到。";
+  var present = {};
+  avail.forEach(function(m){ present[m.producer || "workbuddy"] = 1; });
+  var catalogMissing = servable.filter(function(x){ return !present[x.producer]; });
+  if (catalogMissing.length){
+    clientNote += "；目录未拉到：" + catalogMissing.map(function(x){ return (x.name || producerName(x.producer)) + "（账号在池中，模型表不可用）"; }).join("、");
+  }
   if (readonly.length){
     clientNote += "；另有 " + readonly.map(function(x){ return (x.name || producerName(x.producer)) + "（" + x.total + " 号）"; }).join("、") + " 只可查看，不承接流量。";
   }
@@ -3238,6 +3300,9 @@ function viewRuntime(){
       '<div class="hint" style="margin-top:9px">' + esc(sc.restart_note || "") + '<br>' + esc(sc.source_hint || "") +
       (sc.config_path ? ('<br>配置文件：<span class="mono">' + esc(sc.config_path) + '</span>') : "") + '</div>');
   }
+
+  // 成长任务：默认不自动扫描（每次扫描都会打上游）。先给按钮，用户点再拉。
+  html += growthCard();
 
   // 死信模型
   var md = (S.modeldead && S.modeldead.entries) || {};
@@ -3911,6 +3976,63 @@ function selfTestCard(){
   }).join("") + '</div>') : '<div class="empty">点右上角「开始自检」，依次验证管理面、模型表与对话链路。</div>';
   return card("连通性自检", "",
     body, '<button class="rf" data-action="selftest">' + svg("shield") + (st && st.running ? "自检中…" : "开始自检") + '</button>');
+}
+/* growthCard 成长任务面板：只回答“哪些账号还有哪些没做、能不能帮做”。 */
+function growthCard(){
+  var g = S.growth;
+  var busy = S.growthBusy;
+  var accountBusy = S.growthAccountBusy || "";
+  var extra = '<button class="rf" data-action="growth-scan" ' + (busy ? "disabled" : "") + '>' +
+    svg("refresh") + (busy ? "扫描中…" : "扫描任务") + '</button>';
+  if (!g){
+    return card("成长任务", "",
+      '<div class="empty">还没扫描。点右上角「扫描任务」拉取当前任务状态。</div>', extra);
+  }
+  var accts = g.accounts || [];
+  var rows = accts.map(function(a){
+    var tasks = a.tasks || [];
+    var done = a.done || 0;
+    var pending = a.pending || 0;
+    var claimable = a.claimable || 0;
+    var canHelp = a.can_help || 0;
+    var trows = tasks.map(function(t){
+      var prog = (t.progress && t.progress.target) ? (t.progress.current + " / " + t.progress.target) : "—";
+      var action = t.action || "manual";
+      var actionText = action === "run" ? "可以帮你做" : action === "claim" ? "领取奖励" : "需要你完成";
+      var taskTitle = t.task_name || (t.task_desc ? t.task_desc.slice(0, 28) + (t.task_desc.length > 28 ? "…" : "") : (t.task_code || "未命名任务"));
+      var taskDesc = (t.task_desc && t.task_desc !== taskTitle) ? '<div class="td">' + esc(t.task_desc) + '</div>' : "";
+      return '<div class="growth-task">' +
+        '<div class="growth-task-main"><div class="tn">' + esc(taskTitle) + '</div>' + taskDesc + '</div>' +
+        '<div class="prog">' + esc(prog) + '</div>' +
+        '<div class="act ' + esc(action) + '">' + esc(actionText) + '</div>' +
+        '<div class="growth-task-op">' + (action === "run" ? '<button class="tiny" data-action="growth-run-task" data-uid="' + esc(a.uid) + '" data-task="' + esc(t.task_code) + '">做这一项</button>' : action === "claim" ? '<button class="tiny" data-action="growth-run-task" data-uid="' + esc(a.uid) + '" data-task="' + esc(t.task_code) + '">领取</button>' : '') + '</div></div>';
+    }).join("");
+    var btn = "";
+    if (canHelp > 0){
+      var isBusy = accountBusy === a.uid;
+      btn = '<button class="pri tiny" data-action="growth-run-account" data-uid="' + esc(a.uid) + '" ' +
+        (busy || accountBusy ? "disabled" : "") + '>' + (isBusy ? "处理中…" : "帮我做") + '</button>';
+    } else if (claimable > 0){
+      var claimBusy = accountBusy === a.uid;
+      btn = '<button class="tiny" data-action="growth-run-account" data-uid="' + esc(a.uid) + '" ' +
+        (busy || accountBusy ? "disabled" : "") + '>' + (claimBusy ? "处理中…" : "领取奖励") + '</button>';
+    }
+    return '<div class="growth-acct"><div class="growth-head">' +
+      '<details class="growth-det"><summary>' +
+      '<span class="growth-name"><span class="n" title="' + esc(a.nickname || a.uid) + '">' + esc(a.nickname || a.uid) + '</span>' +
+      '<span class="u">' + esc((a.uid || "").slice(0,8)) + '</span></span>' +
+      '<span class="growth-count"><span class="done"><b>' + fmtInt(done) + '</b>已完成</span>' +
+      '<span class="todo"><b>' + fmtInt(pending) + '</b>未完成</span></span></summary>' +
+      (trows ? '<div class="growth-tasks">' + trows + '</div>' : '<div class="growth-empty">' + esc(a.error || "没有可展示的任务") + '</div>') +
+      '</details><div class="growth-act">' + btn + '</div></div></div>';
+  }).join("");
+  var summary = '<div class="growth-summary">' +
+    '<b>' + fmtInt(accts.length) + ' 个账号 · ' + fmtInt(g.pending || 0) + ' 项未完成</b>' +
+    '<span class="sep"></span><span>其中 ' + fmtInt(g.can_help || 0) + ' 项可以帮你做</span>' +
+    '<span class="sep"></span><span>' + fmtInt(g.manual || 0) + ' 项需要你完成</span>' +
+    '<span class="sep"></span><span>' + fmtInt(g.claimable || 0) + ' 项奖励可领取</span></div>';
+  return card("成长任务", "",
+    summary + (rows ? rows : '<div class="empty">没有需要处理的账号</div>'), extra);
 }
 /* loadRuntime 拉运行态页需要的三份数据：定时任务、死信台账、以及最新的 /status
    （粘性/在飞等字段在 status 里）。三份并行，任一失败不拖累其余。 */
@@ -4771,6 +4893,33 @@ async function schedToggle(key, next){
     toast("ok", "已" + (next ? "启用" : "停用") + "该任务，重启网关后生效", 4600);
   } catch (e) { toast("err", e.message, 9000); }
 }
+/* growthScan 只读扫描成长任务；不打 /status，不触发任何写操作。 */
+async function growthScan(){
+  if (S.growthBusy) return;
+  S.growthBusy = true; render();
+  try {
+    S.growth = await api("/admin/growth/tasks");
+    toast("ok", "已扫描：" + fmtInt((S.growth.accounts || []).length) + " 个账号还有 " + fmtInt(S.growth.pending || 0) + " 项没做", 3600);
+  } catch (e) { toast("err", e.message || String(e), 9000); }
+  finally { S.growthBusy = false; render(); }
+}
+/* growthRunAccount 只处理用户点的那一个账号；task 为空时处理整号。 */
+async function growthRunAccount(uid, taskCode){
+  uid = uid || "";
+  if (!uid || S.growthBusy || S.growthAccountBusy) return;
+  S.growthAccountBusy = uid; render();
+  try {
+    var url = "/admin/growth/accounts/" + encodeURIComponent(uid) + "/run";
+    if (taskCode) url += "?task=" + encodeURIComponent(taskCode);
+    var r = await api(url, { method: "POST", body: {} });
+    S.growth = await api("/admin/growth/tasks");
+    var msg = "已处理该账号";
+    if (r && r.claimed) msg += "，领取 " + fmtInt(r.claimed) + " 项";
+    if (r && r.failed) msg += "，" + fmtInt(r.failed) + " 项未成功";
+    toast("ok", msg, 5200);
+  } catch (e) { toast("err", e.message || String(e), 9000); }
+  finally { S.growthAccountBusy = ""; render(); }
+}
 /* modeldeadClear 清空模型死信台账（误杀兜底）。 */
 async function modeldeadClear(){
   try {
@@ -4927,6 +5076,9 @@ async function actOn(t){
     if (act === "float-item") return floatItemToggle(t.getAttribute("data-id"), t.getAttribute("data-next") === "1");
     if (act === "float-range") return floatApply({ range: t.getAttribute("data-range") });
     if (act === "float-theme") return floatApply({ theme: t.getAttribute("data-theme") });
+    if (act === "growth-scan") return growthScan();
+    if (act === "growth-run-account") return growthRunAccount(t.getAttribute("data-uid"));
+    if (act === "growth-run-task") return growthRunAccount(t.getAttribute("data-uid"), t.getAttribute("data-task"));
     if (act === "modeldead-clear") return modeldeadClear();
     if (act === "codex-detach-preview") return codexDetachPreview();
     if (act === "codex-detach-apply") return codexDetachApply();
@@ -5093,6 +5245,25 @@ document.addEventListener("click", function(ev){
   startStatsPolling(); // 先挂上，SSE open 后会把它停掉；这样首个 2s 内也有兜底
   setInterval(function(){ loadHealth(); }, 15000);
   window.addEventListener("resize", fitAllTokens);   // 卡宽随窗口变，重算 Tokens 双形态
+  // 目录自动自愈：来源账号还在，但这次没拉到模型表时（OpenCode key 过期、代理抖动、
+  // 上游瞬时 401），页面不能一直停在「模型目录不可用」等用户手动刷新。90 秒最多强制
+  // 重探一次；目录恢复后条件自动消失，不会持续打上游。
+  setInterval(function(){
+    if (!S.out || !S.status) return;
+    var present = {};
+    ((S.out.available_models || [])).forEach(function(m){ present[m.producer || "workbuddy"] = 1; });
+    var missing = ((S.status.producer_totals || [])).filter(function(x){
+      return x && x.servable && Number(x.total) > 0 && !present[x.producer];
+    });
+    if (!missing.length) return;
+    var now = Date.now();
+    if (S.catalogHealAt && now - S.catalogHealAt < 90000) return;
+    S.catalogHealAt = now;
+    var beforeOut = JSON.stringify(S.out || null), beforeModels = JSON.stringify(S.models || []);
+    Promise.all([loadOutput(true), loadModels()]).then(function(){
+      if (JSON.stringify(S.out || null) !== beforeOut || JSON.stringify(S.models || []) !== beforeModels) render();
+    }).catch(function(){});
+  }, 30000);
   setInterval(function(){ loadStatus().then(function(changed){ if (changed) render(); }); }, 30000);
   // 概览页的「正在发生」需要知道此刻有几个请求在飞、跑的是哪个模型，而这两个只
   // 在 /status 里（accounts[].in_flight / live_models）——跟 SSE 的统计线无关。
