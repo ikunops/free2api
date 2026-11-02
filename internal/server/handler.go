@@ -281,6 +281,14 @@ func NewHandler(cfg Config) *Handler {
 	h.mux.HandleFunc("GET /{$}", h.webuiPage)
 	h.mux.HandleFunc("GET /management.html", h.webuiPage)
 	h.mux.HandleFunc("GET /healthz", h.healthz)
+	// 启动预热一次余额：ZCode 的 credits 只能从 /admin/credits 链路读到（套餐
+	// token 不在反代凭据里），不预热则重启后池里恒 0，硬冷却永远解不开。
+	// 延迟 3s 让监听先就绪；失败只影响本轮，页面刷新会再触发。
+	go func() {
+		defer func() { _ = recover() }()
+		time.Sleep(3 * time.Second)
+		h.creditsSnapshot(true)
+	}()
 	return h
 }
 

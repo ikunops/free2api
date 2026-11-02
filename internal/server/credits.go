@@ -346,6 +346,13 @@ func (h *Handler) fillZCodeCredit(row *creditRow, plan zcodeCredPlan, soon, urge
 		}
 	}
 	row.Remain, row.Expiring, row.Urgent, row.ExpiresAt = remain, expiring, urgentRemain, expires
+	if remain > 0 {
+		// 关键：把 ZCode 真实余额写回号池。此前这条链路只填 creditRow（展示用），
+		// 池里 credits 恒 0 —— 一旦上游回 1113 触发 CoolHard，ReenableIfCredits 永远
+		// 等不到「余额>0」，账号就被硬冷却到次日 04:00，即使套餐里有 3 亿 token。
+		// 写回后：credits 参与选号权重，且 ReenableIfCredits 会顺手清掉硬冷却。
+		h.cfg.Pool.ReenableIfCredits(row.UID, remain)
+	}
 	if total > 0 {
 		tv, uv := total, used
 		row.Total, row.Used = &tv, &uv
