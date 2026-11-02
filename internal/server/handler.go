@@ -119,6 +119,10 @@ type Config struct {
 	GrowthRun        func(context.Context) (any, error)
 	GrowthRunAccount func(context.Context, string, string) (any, error)
 
+	// QoderCreditRun Qoder「每天领 100 Credits」手动触发（由 gateway 注入 scheduler）。
+	// nil = 不提供该管理入口。
+	QoderCreditRun func(context.Context) (any, error)
+
 	// Shutdown 触发进程优雅停机（由 cmd/server 注入 ctx 的 cancel）。
 	//
 	// 为什么要有这个端点：桌面控制台（cmd/desktop）可能代理到一个**别的进程**起的
@@ -256,6 +260,9 @@ func NewHandler(cfg Config) *Handler {
 		}
 		if h.cfg.GrowthRunAccount != nil {
 			h.mux.HandleFunc("POST /admin/growth/accounts/{uid}/run", h.withLocalOrAuth(h.adminGrowthRunAccount))
+		}
+		if h.cfg.QoderCreditRun != nil {
+			h.mux.HandleFunc("POST /admin/qoder/credit/run", h.withLocalOrAuth(h.adminQoderCreditRun))
 		}
 		// 改网关密钥（生成/设置/清空）：落盘 config.json，重启生效。
 		// 必须 withLocalOrAuth 而不是 withAuth —— 一把还没生效的密钥无法鉴权自己。

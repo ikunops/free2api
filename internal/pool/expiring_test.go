@@ -261,3 +261,41 @@ func TestSetCreditsDetailedUrgentClamped(t *testing.T) {
 		t.Fatalf("urgent 负值应钳 0: %d", urgent)
 	}
 }
+
+// TestQoderCreditsEnterPoolAndSteerPick Qoder 的 credits 必须能进池并参与「快过期优先」。
+// 回归背景：选号权重原先只吃 WorkBuddy 签到写入的 credits，Qoder 的 100 Credits
+// 活动完全不进池 → Qoder 号永远按 credits=0 排，先到期的积分反而没人用。
+// 本测试直接把 Qoder 余额写进同一个 SetCreditsDetailed 入口，锚定「来源无关」。
+func TestQoderCreditsEnterPoolAndSteerPick(t *testing.T) {
+	p := New("")
+	p.Add(&auth.Auth{UID: "qoder-expiring"})
+	p.Add(&auth.Auth{UID: "workbuddy-stable"})
+	// Qoder：100 credits，全部 7 天内到期（紧急档）。
+	p.SetCreditsDetailed("qoder-expiring", 100, 100, 100)
+	// WorkBuddy：余额大得多，但无到期压力。
+	p.SetCreditsDetailed("workbuddy-stable", 5000, 0, 0)
+
+	p.mu.RLock()
+	eQ := p.byUID["qoder-expiring"]
+	eW := p.byUID["workbuddy-stable"]
+	if eQ.credits != 100 || eQ.creditsUrgent != 100 {
+		t.Errorf("Qoder credits=%d urgent=%d，want 100/100", eQ.credits, eQ.creditsUrgent)
+	}
+	if eW.creditsUrgent != 0 {
+		t.Errorf("WorkBuddy urgent 不应被污染")
+	}
+	p.mu.RUnlock()
+
+	// 紧急档硬分层：pick 里「有 urgent 就只在 urgent 号里选」由 creditsUrgent>0 驱动，
+	// 这里直接锚定该触发条件（pickWeighted 有随机性，不适合断言具体选中）。
+	p.mu.RLock()
+	urgentQ := p.byUID["qoder-expiring"].creditsUrgent > 0
+	urgentW := p.byUID["workbuddy-stable"].creditsUrgent > 0
+	p.mu.RUnlock()
+	if !urgentQ {
+		t.Errorf("Qoder 应被识别为紧急档账号")
+	}
+	if urgentW {
+		t.Errorf("WorkBuddy 不应被识别为紧急档账号")
+	}
+}

@@ -549,7 +549,7 @@ ol.steps code{background:var(--soft);padding:1px 5px;border-radius:4px;font-size
 /* 五列：勾选 · 模型 id · 别名（吃剩余宽度，把右侧整块推到固定位置）· 徽标 · 上下文与能力。
    末列是**固定宽**，所以它的起点与行的右边缘保持固定距离——不会因为模型名或徽标长短左右浮动。
    三处用 .mrow 的清单（发布清单 / 出口子清单 / ZCode 建供应商）共用这套列，改这里三处一起变。 */
-.mrow{display:grid;grid-template-columns:18px minmax(150px,max-content) minmax(0,1fr) max-content 152px;align-items:center;
+.mrow{display:grid;grid-template-columns:18px minmax(0,1fr) minmax(150px,max-content) max-content 152px;align-items:center;
   min-height:41px;gap:10px;padding:8px 13px;border-bottom:1px solid var(--line2);font-size:12.5px;cursor:pointer}
 .mrow:last-child{border-bottom:0}
 .mrow:hover{background:var(--hover)}
@@ -561,8 +561,8 @@ ol.steps code{background:var(--soft);padding:1px 5px;border-radius:4px;font-size
    勾上后收起非免费行（与「显示未授权」同一套做法：纯 CSS，不动勾选状态、不改计数口径）。 */
 .mlist.freeonly .mrow.paid{display:none}
 .mrow input{width:15px;height:15px;margin:0;accent-color:var(--acc);cursor:pointer}
-.mrow .mid{font-size:12px;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.mrow .mname{margin:0;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.mrow .mid{font-size:11.5px;color:var(--fg3);min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.mrow .mname{margin:0;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12.5px}
 .mrow .mbits{display:flex;gap:5px;justify-content:flex-start;align-items:center;flex-wrap:wrap}
 /* 上下文与能力徽标：末列整块。列宽固定（见 .mrow 的第五列），所以所有行的起点对齐在
    同一条竖线上，不随模型名/徽标长短漂移——这是用户点名的要求：位置不能"紧随费率之后"。
@@ -659,7 +659,7 @@ ol.steps code{background:var(--soft);padding:1px 5px;border-radius:4px;font-size
 .card.fold > .card-head:hover{background:var(--hover2)}
 .card.fold h2 .mcaret{display:inline-block;width:5px;height:5px;margin-right:5px;border-top:1.5px solid currentColor;border-right:1.5px solid currentColor;transform:rotate(45deg);transform-origin:50% 50%;color:var(--fg3);transition:transform .12s ease}
 .card.fold.open h2 .mcaret{transform:rotate(135deg)}
-@media(max-width:860px){.mrow{grid-template-columns:18px minmax(0,1fr) max-content 152px}.mrow .mname{display:none}}
+@media(max-width:860px){.mrow{grid-template-columns:18px minmax(0,1fr) max-content 152px}.mrow .mid{display:none}}
 /* 多出口：每个出口一块；「服务来源」用圆角标签勾选 */
 .chan{border:1px solid var(--line2);border-radius:var(--r2);padding:13px 15px;margin-bottom:12px}
 .chan-head{display:flex;gap:10px;align-items:center;margin-bottom:11px}
@@ -2496,8 +2496,8 @@ function chanModelBodyHtml(c, i){
       return '<label class="mrow' + (on ? "" : " off") + '">' +
         '<input type="checkbox" data-cmk="' + i + '" data-ckv="' + esc(key) + '"' + (on ? " checked" : "") +
         (inhSet[key] ? ' data-cmi="1"' : '') + '>' +
-        '<span class="mid mono">' + esc(m.full_id) + '</span>' +
-        '<span class="mname hint">' + esc(m.name || "") + '</span>' +
+        '<span class="mname" title="' + esc(m.full_id) + '">' + esc(m.name || m.full_id) + '</span>' +
+        '<span class="mid mono" title="客户端回传的模型 id">' + esc(m.full_id) + '</span>' +
         '<span class="mbits">' + bits.join("") + '</span><span class="mmeta">' + modelBitsHtml(m) + '</span></label>';
     }).join("");
   }).join("");
@@ -2825,8 +2825,8 @@ function viewOutput(){
         return '<label class="mrow' + (on ? "" : " off") + (un ? " unent" : "") + (paid ? " paid" : "") + '"' +
           ' data-msearch="' + esc(hay.toLowerCase()) + '" data-mprod="' + esc(mprod) + '" data-mfree="' + (m.free ? "1" : "0") + '">' +
           '<input type="checkbox" data-model="' + esc(key) + '"' + (on ? " checked" : "") + (m.entitled === false || m.route_available === false ? " disabled" : "") + '>' +
-          '<span class="mid mono">' + esc(m.full_id) + '</span>' +
-          '<span class="mname hint">' + esc(m.name || "") + '</span>' +
+          '<span class="mname" title="' + esc(m.full_id) + '">' + esc(m.name || m.full_id) + '</span>' +
+          '<span class="mid mono" title="客户端回传的模型 id">' + esc(m.full_id) + '</span>' +
           '<span class="mbits">' + bits.join("") + '</span><span class="mmeta">' + modelBitsHtml(m) + '</span></label>';
       };
       return head + '<div class="mbody">' + ent.map(rowOf).join("") + unent.map(rowOf).join("") + '</div>';
@@ -4696,8 +4696,8 @@ function zcodeCreateForm(z){
     return '<label class="mrow' + (on ? "" : " off") + '" data-msearch="' +
       esc(((m.full_id||"") + " " + (m.name||"")).toLowerCase()) + '">' +
       '<input type="checkbox" data-zmodel="' + esc(m.full_id) + '"' + (on ? " checked" : "") + '>' +
-      '<span class="mid mono">' + esc(m.full_id) + '</span>' +
-      '<span class="mname hint">' + esc(m.name || "") + '</span>' +
+      '<span class="mname" title="' + esc(m.full_id) + '">' + esc(m.name || m.full_id) + '</span>' +
+      '<span class="mid mono" title="写入 ZCode 的模型 id">' + esc(m.full_id) + '</span>' +
       '<span class="mbits">' + bits.join("") + '</span><span class="mmeta">' + modelBitsHtml(m) + '</span></label>';
   }).join("");
 

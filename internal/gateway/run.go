@@ -144,6 +144,9 @@ func Start(opts Options) (*Instance, error) {
 	p.SetSoftRateMax(cfg.SoftRateMaxDur)               // 软冷却指数退避封顶（soft_rate_max，默认 2h）
 	p.SetWeights(cfg.Pool.IdleWeightPerHour, cfg.Pool.IdleWeightMax)
 	p.SetCostExploreInterval(cfg.CostExploreIntervalDur) // costTier 探索窗口（issue #136，默认 30m；0 关停）
+	// 批次账本的重算窗口必须与 scheduler 的 ExpiringSoon/Urgent 同源，否则同一批积分
+	// 会被两套口径轮流标注「快过期」，权重跟着抖。
+	p.SetCreditBatchWindows(cfg.ExpiringSoonDur, cfg.ExpiringUrgentDur)
 
 	// 输出侧配置（模型前缀 / 费率提示）：运行期可改，存 data/output.json。
 	// 必须在 session / handler 之前建好——粘性路由的模型名解析要用它的前缀。
@@ -225,6 +228,7 @@ func Start(opts Options) (*Instance, error) {
 		SchoolHours:          cfg.Schedule.SchoolHours,
 		CatHours:             cfg.Schedule.CatHours,
 		GrowthHours:          cfg.Schedule.GrowthHours,
+		QoderCreditHours:     cfg.Schedule.QoderCreditHours,
 		ActivityReportCount:  cfg.Schedule.ActivityReportCount,
 		ExpiringSoonWindow:   cfg.ExpiringSoonDur,   // 临近档（14d）优先消耗（issue:积分过期）
 		ExpiringUrgentWindow: cfg.ExpiringUrgentDur, // 紧急档（7d）优先于临近档
@@ -235,6 +239,7 @@ func Start(opts Options) (*Instance, error) {
 		SchoolDisabled:       !cfg.Schedule.SchoolEnabled,
 		CatDisabled:          !cfg.Schedule.CatEnabled,
 		GrowthEnabled:        cfg.Schedule.GrowthEnabled,
+		QoderCreditEnabled:   cfg.Schedule.QoderCreditEnabled,
 	})
 	switch {
 	case !cfg.Schedule.CheckinEnabled:
@@ -335,6 +340,9 @@ func Start(opts Options) (*Instance, error) {
 		GrowthRunAccount: func(ctx context.Context, uid, taskCode string) (any, error) {
 			return sch.RunGrowthAccountReport(ctx, uid, taskCode)
 		},
+		QoderCreditRun: func(ctx context.Context) (any, error) {
+			return sch.RunQoderCreditReport(ctx)
+		},
 		// 优雅停机入口（POST /admin/shutdown）：桌面控制台停「别的进程起的」网关时
 		// 走这里，落盘/Flush/关监听全走与信号同一条路径。cancel 是幂等的。
 		Shutdown: cancel,
@@ -374,6 +382,13 @@ func Start(opts Options) (*Instance, error) {
 	cleanups.add(runner.Close)
 
 	go sch.Run(ctx)
+	// Qoder 余额不来自 WorkBuddy 签到：启动后台补拉一次，否则池里 credits 恒 0，
+	// 选号权重与「快过期优先」对 Qoder 不生效。失败只记日志，不阻塞启动。
+	go func() {
+		defer func() { _ = recover() }()
+		time.Sleep(2 * time.Second)
+		sch.RefreshQoderBalancesNow(ctx)
+	}()
 
 	srv := &http.Server{
 		Addr:              cfg.Listen,

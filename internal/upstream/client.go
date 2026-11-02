@@ -821,6 +821,10 @@ type Client struct {
 	// 空 = 内置缺省 https://gateway.qoder.com.cn（见 qoder.go）。
 	// 凭证自带的 upstream_base 优先级更高（账号级 > 实例级 > 内置缺省）。
 	ChatBaseQoder string
+	// QoderOpenAPIBase Qoder 账户 API base 覆盖（活动/领取）。
+	// 空 = 内置缺省 https://openapi.qoder.com.cn（见 qoder_credit.go）。
+	QoderOpenAPIBase string
+
 
 	// GlobalEnabled 是否启用 global realm 路由（config global.enabled，缺省 true）。
 	// false 即显式逃生门：即使用户 auth 写了 realm=global 也**不**路由到 global base——

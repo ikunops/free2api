@@ -436,3 +436,55 @@ func TestModelGroupsAreJoinedWithoutCommaSeparators(t *testing.T) {
 		t.Error("模型分组数组又被直接拼进 #mList：数组会隐式转成逗号分隔字符串")
 	}
 }
+
+// TestModelRowShowsHumanNameFirst 模型清单行必须以**可读模型名**为主显示、
+// 机器 id（producer:upstream-key-rate）为副显示。
+//
+// 回归背景：Qoder 上游目录返回的是内部路由 key（qmodel_38max / gfmodel …），
+// 旧渲染把 full_id 放在第一列当主显示，真实名（Qwen3.8-Max）反而在右侧灰字，
+// 结果整张清单看起来全是不可读的机器串。id 不能改（客户端回传的就是它），
+// 所以只能改显示顺序——这条测试锁住顺序，避免以后又被调回去。
+func TestModelRowShowsHumanNameFirst(t *testing.T) {
+	css := extractCSS(t)
+	body := scriptBody(t)
+
+	// 三处清单（主发布清单 / 出口子清单 / ZCode 建供应商）都必须 name 在前、id 在后。
+	for _, marker := range []string{`data-model=`, `data-cmk=`, `data-zmodel=`} {
+		idx := strings.Index(body, marker)
+		if idx < 0 {
+			t.Fatalf("找不到清单渲染点 %s", marker)
+		}
+		rest := body[idx:]
+		// 取这一行渲染的结尾（到下一个 </label> 为止）
+		end := strings.Index(rest, "</label>")
+		if end < 0 {
+			t.Fatalf("%s 行缺少 </label>", marker)
+		}
+		row := rest[:end]
+		nameAt := strings.Index(row, `class="mname"`)
+		midAt := strings.Index(row, `class="mid mono"`)
+		if nameAt < 0 || midAt < 0 {
+			t.Fatalf("%s 行缺少 mname/mid 元素：name=%d mid=%d", marker, nameAt, midAt)
+		}
+		if nameAt > midAt {
+			t.Errorf("%s 行顺序反了：可读名必须在机器 id 之前（name@%d, mid@%d）", marker, nameAt, midAt)
+		}
+	}
+
+	// 真实名缺失时必须回落到 full_id，不能渲染成空白行。
+	if !strings.Contains(body, `esc(m.name || m.full_id)`) {
+		t.Error("真实名缺失时应回落到 full_id，而不是留空")
+	}
+
+	// 列定义：第一列名字（可伸缩），第二列 id（可省略号）。
+	if !regexp.MustCompile(`\.mrow\{[^}]*grid-template-columns:18px minmax\(0,1fr\) minmax\(150px,max-content\)`).MatchString(css) {
+		t.Error("模型行 grid 列顺序应为「名字自适应 + id max-content」")
+	}
+	// 窄屏：隐藏机器 id，保留可读名（以前反着来，窄屏只剩机器串）。
+	if !regexp.MustCompile(`@media\(max-width:860px\)\{[^\n]*\.mrow \.mid\{display:none\}`).MatchString(css) {
+		t.Error("窄屏应隐藏机器 id，保留可读名")
+	}
+	if regexp.MustCompile(`@media\(max-width:860px\)\{[^\n]*\.mrow \.mname\{display:none\}`).MatchString(css) {
+		t.Error("窄屏不应隐藏可读名（旧行为）")
+	}
+}

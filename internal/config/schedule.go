@@ -21,6 +21,7 @@ type Schedule struct {
 	SchoolHours    []int `json:"school_hours"`    // [12] 开学季任务（迁移自 school/cat 两条系统 crontab）
 	CatHours       []int `json:"cat_hours"`       // [1] 夜猫窗口 23-08 CST，01:00 窗口内补 1 次
 	GrowthHours    []int `json:"growth_hours"`    // [1] 通用成长任务扫描 + 领取已完成（默认关闭）
+	QoderCreditHours []int `json:"qoder_credit_hours"` // [10] Qoder 每日 100 Credits 领取
 	// CheckinEnabled/TravelEnabled/ActivityEnabled/KeepaliveEnabled/SchoolEnabled/CatEnabled
 	// 显式禁用开关（缺省 true）。
 	//
@@ -38,6 +39,8 @@ type Schedule struct {
 	CatEnabled       bool `json:"cat_enabled"`       // 缺省 true；false = 停夜猫子任务
 	// GrowthEnabled 成长任务默认关闭：扫描是只读，但领取是写操作；用户显式开启后再定时跑。
 	GrowthEnabled bool `json:"growth_enabled"`
+	// QoderCreditEnabled Qoder 每日 Credits 领取默认关闭：领取是写操作，用户显式开启后再定时跑。
+	QoderCreditEnabled bool `json:"qoder_credit_enabled"`
 	// ActivityReportCount 每号每次活跃上报的条数：领猫前置需 5 次对话，
 	// 默认 5 条把 chat_5 刷满；0/缺省=1 兼容旧行为。
 	ActivityReportCount int `json:"activity_report_count"`
@@ -59,6 +62,7 @@ func DefaultSchedule() Schedule {
 		SchoolHours:         []int{12},
 		CatHours:            []int{1},
 		GrowthHours:         []int{1},
+		QoderCreditHours:    []int{10},
 		CheckinEnabled:      true,
 		TravelEnabled:       true,
 		ActivityEnabled:     true,
@@ -66,6 +70,7 @@ func DefaultSchedule() Schedule {
 		SchoolEnabled:       true,
 		CatEnabled:          true,
 		GrowthEnabled:       false,
+		QoderCreditEnabled:  false,
 		ActivityReportCount: 5, // 领猫前置需 5 次对话，5 连发刷满 chat_5
 	}
 }
@@ -96,6 +101,9 @@ func (s *Schedule) Normalize() error {
 	}
 	if len(s.CatHours) == 0 {
 		s.CatHours = []int{1}
+	}
+	if len(s.QoderCreditHours) == 0 {
+		s.QoderCreditHours = []int{10}
 	}
 	// 0/负数 → 1 条（兼容旧行为：每号每天 1 条上报点亮连登）。
 	if s.ActivityReportCount <= 0 {
@@ -128,7 +136,10 @@ func (s *Schedule) validateHours() error {
 	if err := checkHourRange("schedule.cat_hours", "cat_enabled", s.CatHours); err != nil {
 		return err
 	}
-	return checkHourRange("schedule.growth_hours", "growth_enabled", s.GrowthHours)
+	if err := checkHourRange("schedule.growth_hours", "growth_enabled", s.GrowthHours); err != nil {
+		return err
+	}
+	return checkHourRange("schedule.qoder_credit_hours", "qoder_credit_enabled", s.QoderCreditHours)
 }
 
 func checkHourRange(field, switchKey string, hours []int) error {

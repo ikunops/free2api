@@ -192,6 +192,7 @@ func (p *Pool) applyAccountsLocked(accounts map[string]stateAccount) {
 			consecutiveFails: s.ConsecutiveFails,
 			creditsExpiring:  expiring,
 			creditsUrgent:    urgent,
+			creditBatches:    batchesFromPersist(s.CreditBatches, now),
 		}
 		// 恢复熔断器：breakerUntil 在未来才恢复（惰性过滤过期/零值，与落盘同口径）。
 		// retryCount 仅在 breakerUntil 未过期时恢复——已过期则归零（不保留无用退避指数）。
@@ -442,6 +443,7 @@ func (p *Pool) stateOverviewLocked() stateFile {
 			CreditsUrgent:    e.creditsUrgent,
 			ModelCooldowns:   mcs,
 			ModelCosts:       mcosts,
+			CreditBatches:    p.batchesForPersist(e, now),
 		}
 	}
 	return sf
