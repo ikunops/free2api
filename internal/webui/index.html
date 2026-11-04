@@ -872,7 +872,7 @@ const S = {
   credits: null, creditsBusy: false, creditsPolls: 0,
   codex: null, codexPlan: null, codexModel: "", codexDetachPlan: null,
   zcode: null, zcodePlan: null, zcodeShowAll: false, zcodeForm: null, zcodeSel: {}, keyReveal: false, cardOpen: loadCardOpen(),
-  stats: null, statsRange: "7d", statsSort: { key: "requests", dir: -1 }, statsAt: null, schedule: null, modeldead: null, selftest: null, growth: null, growthBusy: false, growthAccountBusy: "", growthTaskBusy: "", growthOpen: loadGrowthOpen(), growthPollBusy: false, growthAutoTried: false, growthRendering: false,
+  stats: null, statsRange: "7d", statsSort: { key: "requests", dir: -1 }, trendMetric: (localStorage.getItem("f2a_trend_metric") === "tokens" ? "tokens" : "requests"), statsAt: null, schedule: null, modeldead: null, selftest: null, growth: null, growthBusy: false, growthAccountBusy: "", growthTaskBusy: "", growthOpen: loadGrowthOpen(), growthPollBusy: false, growthAutoTried: false, growthRendering: false,
   theme: localStorage.getItem("f2a_theme") || "",
   scan: null, scanTimer: null,
   floatwin: null, floatBusy: false,
@@ -1227,25 +1227,33 @@ function lbCell(key, k, v, n){
 function ovTrend(series){
   var pts = (series || []).slice(-31);
   if (!pts.length) return '<div class="empty">这个区间还没有请求。跑一次对话后刷新，这里就会出现逐日柱状图。</div>';
+  // 指标切换：requests（默认）或 tokens。两者都在 /v1/stats 的 series 里，
+  // 只是此前只画了 requests，token 只藏在悬停提示里。
+  var metric = S.trendMetric === "tokens" ? "tokens" : "requests";
+  var valOf = function(p){ return Number(metric === "tokens" ? p.tokens : p.requests) || 0; };
   var peak = 0;
-  pts.forEach(function(p){ var r = Number(p.requests) || 0; if (r > peak) peak = r; });
+  pts.forEach(function(p){ var v = valOf(p); if (v > peak) peak = v; });
   var bars = pts.map(function(p){
-    var r = Number(p.requests) || 0;
-    var h = peak > 0 ? Math.max(r > 0 ? 5 : 1, Math.round(r * 100 / peak)) : 1;
-    var title = String(p.day || "") + " · 请求 " + fmtInt(r) + " · 成功 " + fmtInt(p.success) +
+    var v = valOf(p);
+    var h = peak > 0 ? Math.max(v > 0 ? 5 : 1, Math.round(v * 100 / peak)) : 1;
+    var title = String(p.day || "") + " · 请求 " + fmtInt(p.requests) + " · 成功 " + fmtInt(p.success) +
       " · 失败 " + fmtInt(p.failed) + " · Tokens " + (p.partial ? "≥" : "") + fmtInt(p.tokens) +
       (p.partial ? "（这天缺输入 token，为下限）" : "");
-    return '<div class="tb' + (r > 0 ? "" : " zero") + (p.partial ? " part" : "") +
+    return '<div class="tb' + (v > 0 ? "" : " zero") + (p.partial ? " part" : "") +
       '" style="height:' + h + '%" title="' + esc(title) + '"></div>';
   }).join("");
   var step = Math.max(1, Math.ceil(pts.length / 10));
   var xs = pts.map(function(p, i){
     return '<div class="tx">' + (i % step === 0 ? esc(String(p.day || "").slice(5)) : "") + '</div>';
   }).join("");
-  var tot = pts.reduce(function(a, p){ return a + (Number(p.requests) || 0); }, 0);
+  var tot = pts.reduce(function(a, p){ return a + valOf(p); }, 0);
+  var partial = pts.some(function(p){ return p.partial; });
+  var unit = metric === "tokens" ? " tokens" : " 次请求";
+  var peakUnit = metric === "tokens" ? " tokens/天" : " 次/天";
   return '<div class="trend">' + bars + '</div><div class="trend-x">' + xs + '</div>' +
-    '<div class="hint" style="margin-top:9px">' + esc(ovRangeName()) + ' 共 ' + fmtInt(tot) +
-    ' 次请求，峰值 ' + fmtInt(peak) + ' 次/天。</div>';
+    '<div class="hint" style="margin-top:9px">' + esc(ovRangeName()) + ' 共 ' +
+    (partial && metric === "tokens" ? "≥" : "") + fmtInt(tot) + unit +
+    '，峰值 ' + fmtInt(peak) + peakUnit + '。</div>';
 }
 /* ovDonut 状态环：conic-gradient 画一圈，不引图表库。val 放环心，pct 决定颜色占比。 */
 function ovDonut(pct, color, val){
@@ -1546,7 +1554,12 @@ function viewOverview(){
     lbCell("lv.rate_tok", "近 " + winSec + "s 生成", fmtInt(live.completion_tokens || 0),
       live.samples ? (live.samples + " 次观测") : "窗口内无观测") +
     '</div>';
-  var trend = card("请求趋势（" + rn + "）", "悬停看当天请求 / 成功 / 失败 / token。", ovTrend(s && s.series));
+  var trendMetric = S.trendMetric === "tokens" ? "tokens" : "requests";
+  var trendSeg = '<div class="seg" style="flex:0 0 auto">' +
+    '<button data-action="trend-metric" data-metric="requests" class="' + (trendMetric === "requests" ? "on" : "") + '">请求</button>' +
+    '<button data-action="trend-metric" data-metric="tokens" class="' + (trendMetric === "tokens" ? "on" : "") + '">Tokens</button>' +
+    '</div>';
+  var trend = card("请求趋势（" + rn + "）", "悬停看当天请求 / 成功 / 失败 / token。", ovTrend(s && s.series), trendSeg);
   var health = ovHealthCard();
   html += health ? ('<div class="grid2">' + trend + health + '</div>') : trend;
   html += ovModelsCard();
@@ -5276,6 +5289,13 @@ async function actOn(t){
       var qk = t.getAttribute("data-kind") || "wb-switch";
       var qm = candImportMeta(qk);
       return doImport(qk, null, null, qm.method, qm.detail);
+    }
+    if (act === "trend-metric"){
+      var m = t.getAttribute("data-metric") === "tokens" ? "tokens" : "requests";
+      if (S.trendMetric === m) return;
+      S.trendMetric = m;
+      try { localStorage.setItem("f2a_trend_metric", m); } catch (e) {}
+      render(); return;
     }
     if (act === "src-refresh") return srcRefresh();
     if (act === "import-paste") return doPaste();

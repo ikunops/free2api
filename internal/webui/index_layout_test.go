@@ -1,6 +1,7 @@
 package webui
 
 import (
+	"os"
 	"regexp"
 	"strings"
 	"testing"
@@ -486,5 +487,28 @@ func TestModelRowShowsHumanNameFirst(t *testing.T) {
 	}
 	if regexp.MustCompile(`@media\(max-width:860px\)\{[^\n]*\.mrow \.mname\{display:none\}`).MatchString(css) {
 		t.Error("窄屏不应隐藏可读名（旧行为）")
+	}
+}
+
+// TestTrendMetricToggle 锚定「请求趋势」卡片的 请求/Tokens 切换：
+// 按钮、data-action、state 字段、以及 ovTrend 读取指标这四处必须同时在。
+// 之前这个卡片只画 requests，token 仅存在于悬停 title 里——用户可见的只有请求数。
+func TestTrendMetricToggle(t *testing.T) {
+	raw, err := os.ReadFile("index.html")
+	if err != nil {
+		t.Fatalf("read index.html: %v", err)
+	}
+	s := string(raw)
+	for _, want := range []string{
+		`data-action="trend-metric"`,
+		`data-metric="requests"`,
+		`data-metric="tokens"`,
+		`S.trendMetric`,
+		`f2a_trend_metric`,
+		`trendMetric === "tokens" ? "tokens" : "requests"`,
+	} {
+		if !strings.Contains(s, want) {
+			t.Errorf("缺少 %q：请求趋势的指标切换不完整", want)
+		}
 	}
 }
