@@ -107,6 +107,8 @@ func gatewayPIDs(self int, deployDir string) []uint32 {
 	defer windows.CloseHandle(windows.Handle(snap))
 
 	wantDir := filepath.Clean(deployDir)
+	// 空 wantDir = 不限目录：只按映像名收（reclaimAllFree2API 的兜底语义）。
+	anyDir := deployDir == ""
 	var out []uint32
 	var pe processEntry32W
 	pe.Size = uint32(unsafe.Sizeof(pe))
@@ -128,7 +130,7 @@ func gatewayPIDs(self int, deployDir string) []uint32 {
 		if ierr != nil || img == "" {
 			continue
 		}
-		if strings.EqualFold(filepath.Clean(filepath.Dir(img)), wantDir) {
+		if anyDir || strings.EqualFold(filepath.Clean(filepath.Dir(img)), wantDir) {
 			out = append(out, uint32(pid))
 		}
 	}
@@ -166,15 +168,30 @@ func (d *desktop) reclaimOn(addr string) {
 			log.Printf("接管时停机失败（继续按进程清理）：%v", err)
 		}
 	}
-	// 清场顺序：先收端口上的旧宿主，再收同 exe 目录的残壳。
+	// 清场必须覆盖两条互相独立的「同一服务」证据，缺一都会漏：
 	//
-	// 端口上的 PID 是唯一可靠的「同一服务」证据：它已经绑定 addr，且
-	// killGatewayPIDs 还会再确认映像名带 free2api；不同目录的旧版/旧包不会
-	// 因路径字符串不同而漏掉。随后按 exe 目录补扫没绑端口的残壳。
+	//  1. 端口上的监听者：已经 bind 了 addr，killGatewayPIDs 再核对映像名，
+	//     跨目录的旧宿主也能收掉（不按路径字符串筛）。
+	//  2. 部署目录里的宿主：旧实例可能已经不再监听（正在退出、或只握着
+	//     端口租约当控制台），此时 pidListeningOn 拿不到它，只能按 deployDir 扫。
+	//
+	// 历史回归（2026-11-06）：这里曾把第 2 条的 d.deployDir 改成 d.exeDir
+	// 并当作等价替换。二者只在「覆盖升级、exe 就在部署目录」时才相等；
+	// 一旦用户从新解压的目录（如 work\build-new）启动，exeDir != deployDir，
+	// 旧宿主在 deployDir 里却扫不到 —— 于是报「控制权仍在另一个程序手里」。
+	// 所以这两条都要保留，且第 2 条必须用 deployDir。
 	killed, failed := killGatewayPIDs(os.Getpid(), []uint32{portPID(addr)})
-	extra, extraFailed := killGatewayProcesses(os.Getpid(), d.exeDir)
+	extra, extraFailed := killGatewayProcesses(os.Getpid(), d.deployDir)
 	killed = append(killed, extra...)
 	failed = append(failed, extraFailed...)
+
+	// 新 exe 从别的文件夹启动时，新文件夹里也可能残留旧壳（同 exeDir）。
+	// 与 deployDir 不同则补扫一轮，两边都覆盖。
+	if d.exeDir != "" && filepath.Clean(d.exeDir) != filepath.Clean(d.deployDir) {
+		extra2, extraFailed2 := killGatewayProcesses(os.Getpid(), d.exeDir)
+		killed = append(killed, extra2...)
+		failed = append(failed, extraFailed2...)
+	}
 	if len(killed) > 0 {
 		log.Printf("已清掉其它网关进程：%v", killed)
 	}
@@ -190,6 +207,20 @@ func portPID(addr string) uint32 {
 		return 0
 	}
 	return pid
+}
+
+// reclaimAllFree2API 是端口租约卡死时的最后一道兜底：按进程名枚举本机所有
+// free2api 进程并逐个终止（排除自己）。何时需要：租约仍被持有但端口上没有
+// 监听者——旧实例正在退出、或只握着租约当控制台。此时 pidListeningOn 拿不到
+// PID，按目录扫又可能因 exeDir != deployDir 漏掉，只剩按映像名这条线索。
+func (d *desktop) reclaimAllFree2API() {
+	killed, failed := killGatewayProcesses(os.Getpid(), "")
+	if len(killed) > 0 {
+		log.Printf("兜底清场：已终止 free2api 进程 %v", killed)
+	}
+	if len(failed) > 0 {
+		log.Printf("WARN: 兜底清场仍有进程未退出：%v", failed)
+	}
 }
 
 // killGatewayPIDs 强杀给定 PID 里「确实是 free2api」的那些。
