@@ -760,6 +760,11 @@ func (h *Handler) applyModelInfoFields(entry map[string]any, mi upstream.ModelIn
 // 纯动态：动态拉取失败/无号 → 该域空列表，无静态兜底；
 // global.enabled=false（显式逃生门）时只列 CN（global 名单不出现）。
 func (h *Handler) modelList() []map[string]any {
+	// 先把各来源目录并发拉一轮（已热则全是缓存命中）。往下各段仍旧调自己的
+	// fetch*，拿到的是刚填好的缓存——所以这里只影响冷启动的耗时，不改任何口径。
+	// 串行版在冷缓存实测 9.55s（opencode TLS 抖动 + 多号重试逐段累加），
+	// 客户端首帧超时就是这么来的。
+	h.readCatalogs(true)
 	out := make([]map[string]any, 0)
 	// published 输出白名单（nil = 全放）。账号能跑什么由上游决定，对外吐什么由用户
 	// 在「输出 API」页勾选决定——见 output.go OutputConfig.Models。这里管「列出来」，
@@ -1194,6 +1199,15 @@ func (h *Handler) decorateModelEntry(e map[string]any, mi upstream.ModelInfo, re
 // 只读 fetchDynamicModels 的 1h 缓存（不额外打上游）；无健康号/拉取失败 → 空数组。
 // id 是裸 id（保存时回传这个），full_id 是客户端实际看到的模型名（realm + 输出前缀）。
 func (h *Handler) availableOutputModels() []map[string]any {
+	return h.availableOutputModelsWith(h.readCatalogs(true))
+}
+
+// availableOutputModelsWith 与 availableOutputModels 同口径，目录由调用方给。
+//
+// 拆出来的理由：/admin/output 首屏走「只读快照」路径（set 来自 readCatalogs(false)，
+// 零上游调用），保存清单与测试仍走实时路径。两条路必须共用同一份行构造逻辑，
+// 否则「面板上看到的」与「保存时记的基线」会分成两套口径。
+func (h *Handler) availableOutputModelsWith(set catalogSet) []map[string]any {
 	sel := h.outputCfgModelSet()
 	known := h.outputCfgBaselineSet()
 	rateHint := h.outputCfg().RateHint
@@ -1223,20 +1237,21 @@ func (h *Handler) availableOutputModels() []map[string]any {
 		return false, reason
 	}
 	groups := make([]group, 0, 4)
+	// 目录来自 catalogSet：实时路径并发拉好，快照路径直接读缓存。这里只做组装。
 	if h.producerAllowed("workbuddy") {
-		groups = append(groups, group{"workbuddy", h.fetchDynamicModels()})
+		groups = append(groups, group{"workbuddy", set.workbuddy})
 	}
 	if h.producerAllowed(upstream.ProducerZCode) {
-		groups = append(groups, group{upstream.ProducerZCode, h.fetchZCodeCatalog()})
+		groups = append(groups, group{upstream.ProducerZCode, set.zcode})
 	}
 	if h.producerAllowed(upstream.ProducerOpenCode) {
-		groups = append(groups, group{upstream.ProducerOpenCode, h.fetchOpenCodeCatalog()})
+		groups = append(groups, group{upstream.ProducerOpenCode, set.opencode})
 	}
 	if h.producerAllowed(upstream.ProducerKilo) {
-		groups = append(groups, group{upstream.ProducerKilo, h.fetchKiloCatalog()})
+		groups = append(groups, group{upstream.ProducerKilo, set.kilo})
 	}
 	if h.producerAllowed(upstream.ProducerQoder) {
-		groups = append(groups, group{upstream.ProducerQoder, h.fetchQoderCatalog()})
+		groups = append(groups, group{upstream.ProducerQoder, set.qoder})
 	}
 	for _, g := range groups {
 		for _, mi := range g.infos {
@@ -1305,7 +1320,9 @@ func (h *Handler) availableOutputModels() []map[string]any {
 	// 型号静默砍掉。key 用 "global:<id>"，与 CN 的同名型号（fast-model、glm-5.3 …）
 	// 各留一把开关，避免「勾了国内版把国际版一起放开」。
 	if h.cfg.GlobalEnabled && h.producerAllowed("workbuddy") {
-		gids, gacct := h.fetchGlobalModels()
+		// 只读路径（live=false）拿不到 global 名单就整段跳过：那是冷启动，后台预热
+		// 补上来后前端重画自然会带上。绝不在这里偷偷打上游——那正是首屏 9 秒的来源。
+		gids, gacct := set.globalIDs, set.globalAcct
 		ginfos := map[string]upstream.ModelInfo{}
 		for _, gi := range h.cfg.Upstream.FetchGlobalModelInfos(gacct) {
 			ginfos[gi.ID] = gi

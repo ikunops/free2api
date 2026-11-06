@@ -798,6 +798,13 @@ function esc(s){
   return String(s === null || s === undefined ? "" : s)
     .replace(/[&<>"']/g, function(c){ return {"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]; });
 }
+/* shortUID 账号 UUID 的短显示：面板那列只需要"能认出是哪个号"，完整 36 位会把
+   列宽撑到别处去（一行 UUID 顶掉昵称/余额两列的宽度）。完整值挂在 title 上，
+   鼠标悬停仍可看到原文，复制也不受影响（复制按钮取的是 data-uid）。 */
+function shortUID(u){
+  u = String(u || "");
+  return u.length > 12 ? u.slice(0, 8) + "\u2026" : u;
+}
 function fmtTime(t){
   // 两种口径都认：unix 秒/毫秒（各 admin 端点）与 RFC3339 字符串（/v1/stats 的
   // since / last_seen 走 Go 的 time.Time，序列化出来是 ISO 串）。以前只认数字，
@@ -2217,7 +2224,7 @@ function viewPool(){
   var rows = list.map(function(a){
     return '<tr class="' + (a.disabled || a.manual_disabled || a.cooling ? "dim" : "") + '">' +
       '<td><b>' + esc(a.nickname || a.uid) + '</b>' +
-        '<div class="hint mono" style="margin:2px 0 0;word-break:break-all">' + esc(a.uid) + '</div></td>' +
+        '<div class="hint mono" style="margin:2px 0 0" title="' + esc(a.uid) + '">' + esc(shortUID(a.uid)) + '</div></td>' +
       '<td>' + producerTag(a) + '</td>' +
       '<td>' + methodTag(a.uid) + realmTags(a) + '</td>' +
       '<td>' + modelCell(a) + '</td>' +
@@ -2852,12 +2859,17 @@ function viewOutput(){
       return x && x.servable && Number(x.total) > 0 && !presentProducers[x.producer];
     });
     if (missingSources.length){
-      rows += missingSources.map(function(x){
-        return '<div class="mgroup"><span><b>' + esc(x.name || producerName(x.producer)) +
+      // rows 是 order.map(...) 出来的**数组**，后面还要 rows.join("")。
+      // 这里早期写法是 ``rows += arr.map(...).join("")``——数组加字符串会退化成
+      // 字符串，于是渲染到「模型发布清单」时 rows.join 直接 TypeError（实测：
+      // opencode 凭据失效时输出 API 整页白掉，控制台报 "rows.join is not a function"）。
+      // 必须 push 进数组，不能改类型。
+      missingSources.forEach(function(x){
+        rows.push('<div class="mgroup"><span><b>' + esc(x.name || producerName(x.producer)) +
           '</b> · 模型目录不可用</span><span class="hint" style="margin:0">' +
           fmtInt(x.total) + ' 个账号 · 未拿到上游模型表</span></div>' +
-          '<div class="mbody"><div class="empty">这家来源的账号还在号池里，但网关这次没拉到模型目录（常见是凭据失效或网络抖动）。修好后点「立即同步上游」即可恢复。</div></div>';
-      }).join("");
+          '<div class="mbody"><div class="empty">这家来源的账号还在号池里，但网关这次没拉到模型目录（常见是凭据失效或网络抖动）。修好后点「立即同步上游」即可恢复。</div></div>');
+      });
     }
     var prodOpts = ['<option value="all"' + (S.mfProducer === "all" ? " selected" : "") + '>全部来源</option>'];
     order.forEach(function(pk){
@@ -3663,8 +3675,13 @@ async function loadSources(){ try { S.src = await api("/admin/sources"); } catch
 async function loadOrigins(){ try { S.origins = await api("/admin/sources/origins"); } catch (e) { S.origins = null; } }
 /* loadOutput(force)：force=true 时带 ?refresh=1——后端清掉目录探测负缓存并重打上游。
    刷新按钮走 force（否则 5min 负缓存内点刷新毫无反应，只能硬刷新页面/重启网关）。 */
-async function loadOutput(force){
-  var path = force ? "/admin/output?refresh=1" : "/admin/output";
+async function loadOutput(force, fast){
+  // fast=true 走只读目录快照（?catalog=0）：绝不打上游，首屏用它。
+  // 六个来源串行探测一次要 9 秒（实测），首屏不值得为「模型清单」等那么久。
+  var path = force ? "/admin/output?refresh=1" : (fast ? "/admin/output?catalog=0" : "/admin/output");
+  // 记住上一版的目录条数：快照路径第一次会拿到空清单，草稿会被铺成"全不勾"。
+  // 真正的目录随后补上来时必须重铺一次，否则面板显示"一个都没发布"而实际全都没收窄。
+  var prevAvail = ((S.out && S.out.available_models) || []).length;
   try { S.out = await api(path); } catch (e) { S.out = null; }
   try { S.codex = await api("/admin/codex"); } catch (e) { S.codex = null; }
   try { S.zcode = await api("/admin/zcode"); } catch (e) { S.zcode = null; }
@@ -3673,6 +3690,10 @@ async function loadOutput(force){
   // 保存后集合不变，只是从此两域各一把开关。用户取消勾选即回到「裸名字同时管两域」。
   var ocfg = (S.out && S.out.output) || {};
   S.realmScoped = (ocfg.models_realm_scoped !== false);
+  // 空清单铺出来的草稿不算"用户的选择"：目录补上来就重铺一次。
+  // 用户真动过（modelDirty）或上一版已有目录的，一律不动——不能把手上勾的冲掉。
+  var nowAvail = ((S.out && S.out.available_models) || []).length;
+  if (!S.modelDirty && prevAvail === 0 && nowAvail > 0) S.modelSel = null;
   initModelSel();
 }
 /* initModelSel 用服务端回显的 available_models 铺一次勾选草稿。
@@ -3687,6 +3708,27 @@ function initModelSel(){
 async function loadModels(){
   try { var r = await api("/v1/models"); S.models = (r && r.data) || []; }
   catch (e) { S.models = []; }
+}
+/* refreshOutputSlow 首屏先用快照画出来，再后台补一次实时目录。
+   只在「这一趟用的是快照」时调用；结果没变就不重画——重画会打断正在敲的输入框。
+   刷新按钮不用它：那条路本来就是用户主动要等一次真刷新。 */
+async function refreshOutputSlow(){
+  if (S.outputSlow) return;
+  S.outputSlow = true;
+  var before = JSON.stringify(S.out || null);
+  try { await loadOutput(false); } catch (e) { /* 补不上就保持快照，不清空 */ }
+  S.outputSlow = false;
+  if (JSON.stringify(S.out || null) !== before) render();
+}
+/* loadModelsSlow 模型清单不阻塞首屏：/v1/models 冷启动要等一轮目录探测。
+   后端已并发预热，清单回来后重画一次，用户看到的是「页面先开、数字再补」。 */
+function loadModelsSlow(){
+  if (S.modelsSlow) return;
+  S.modelsSlow = true;
+  loadModels().then(function(){
+    S.modelsSlow = false;
+    render();
+  }, function(){ S.modelsSlow = false; });
 }
 async function loadSchedule(){ try { S.schedule = await api("/admin/schedule"); } catch (e) { S.schedule = null; } }
 /* ensureOverview 概览首屏要用的数据：区间统计 + 定时任务（余额走 loadCredits 自己的轮询）。
@@ -4368,9 +4410,17 @@ async function refreshAll(silent, force){
   // 再拉 /v1/models。两步必须串行：并发的话 models 很可能先读到还没清掉的旧缓存，
   // 页面看着就是「按了刷新，清单纹丝不动」——那正是这个按钮以前没用、只能硬刷新的原因。
   if (force) await loadOutput(true);
+  // 首屏（还没画过任何东西）走只读目录快照：/admin/output 冷缓存要 9 秒，
+  // 让用户对着「正在读取输出配置…」干等是最差的一种加载态。页面先出来，
+  // 实时目录和模型清单随后各补一次（见文件末尾的 refreshOutputSlow / loadModelsSlow）。
+  var firstPaint = !S.out && !force;
   var jobs = [
-    loadStatus(), loadSources(), loadOrigins(), force ? null : loadOutput(false),
-    loadModels(), loadHealth(), loadCredits(!first), loadDesktop()
+    loadStatus(), loadSources(), loadOrigins(),
+    force ? null : loadOutput(false, firstPaint),
+    // 首屏不等模型清单：冷启动它要等一轮目录探测，`"当前对外 N 个`" 晚几百毫秒没人会怪，
+    // 页面打不开才会。非首屏（后台轮询、动作后刷新）照旧等齐，避免数字来回跳。
+    (firstPaint && !force) ? null : loadModels(),
+    loadHealth(), loadCredits(!first), loadDesktop()
   ].filter(function(p){ return !!p; });
   // 概览要用到区间统计与定时任务：不再等用户点进「请求统计 / 运行态」才拉，
   // 否则首屏概览的这几块永远是空的。
@@ -4393,6 +4443,12 @@ async function refreshAll(silent, force){
   // 滚动动画必须排在 render 之后（那时 DOM 是新节点）、toast 之前（先看到数字滚，
   // 再看到提示，观感上「刷新完成」和「数字到位」是同一拍）。
   if (beforeRender) refreshLiveNumbers(liveSnapshotBefore, beforeRender);
+  // 首屏的两笔后补：实时目录（让「模型发布清单」从快照换成此刻的真实目录）
+  // 与模型清单（让卡头的「当前对外 N 个」到账）。两者都只在首屏触发一次。
+  if (firstPaint && !force){
+    loadModelsSlow();
+    refreshOutputSlow();
+  }
   if (err) toast("err", err, 9000);
   else if (!silent){
     var st = S.status || {};

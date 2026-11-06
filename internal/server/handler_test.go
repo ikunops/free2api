@@ -63,6 +63,14 @@ func resetModelsCache() {
 	kiloCatalogCache.fetched = time.Time{}
 	kiloCatalogCache.lastFail = time.Time{}
 	kiloCatalogCache.Unlock()
+	// qoder 目录同理：它也是包级共享缓存，之前从这份隔离清单里漏掉了。
+	// 漏掉时上一条测试的 qoder 目录会渗进下一条的裸名归属判断（modelOwnerEx
+	// 会因此走进"多家目录都查一遍"的分支），断言就跟着随机漂。
+	qoderCatalogCache.Lock()
+	qoderCatalogCache.infos = nil
+	qoderCatalogCache.fetched = time.Time{}
+	qoderCatalogCache.lastFail = time.Time{}
+	qoderCatalogCache.Unlock()
 }
 
 const sseOK = "data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":1753600000,\"model\":\"glm-5.2\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"你好\"}}]}\n\n" +
