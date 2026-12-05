@@ -1,4 +1,4 @@
-// Package scheduler 定时任务：签到 / 活跃上报 / 猫猫旅行 / token keepalive / 开学季 / 夜猫子 六类独立排程。
+// Package scheduler 定时任务：签到 / 活跃上报 / 猫猫旅行 / token keepalive / 开学季 / 夜猫子 / 成长任务 七类独立排程。
 // 签到成功后重新查余额，余额 > 0 的冷却账号自动解冻。
 package scheduler
 
@@ -29,6 +29,8 @@ type Config struct {
 	KeepaliveHours []int // 默认 [22]
 	SchoolHours    []int // 默认 [12]：开学季任务（迁移自系统 crontab）
 	CatHours       []int // 默认 [1]：夜猫子任务（迁移自系统 crontab）
+	GrowthHours    []int // 默认 [1]：通用成长任务扫描 + 领取已完成（默认关闭）
+	QoderCreditHours []int // 默认 [10]：Qoder「每天领 100 Credits」活动领取
 	// ActivityReportCount 每号每次活跃上报的条数：领猫前置需 5 次对话，
 	// 默认 5 条同一 conversationId 内多轮上报把 chat_5 刷满；0/缺省=1 兼容旧行为。
 	ActivityReportCount int
@@ -55,6 +57,12 @@ type Config struct {
 	SchoolDisabled bool
 	// CatDisabled 显式关闭夜猫子任务排程（schedule.cat_enabled=false）。
 	CatDisabled bool
+	// GrowthEnabled 显式开启成长任务排程（schedule.growth_enabled=true）。
+	// 默认 false：成长任务领取是写操作，只有用户显式开启才定时跑。
+	GrowthEnabled bool
+	// QoderCreditEnabled 显式开启 Qoder 每日 Credits 领取（schedule.qoder_credit_enabled=true）。
+	// 默认 false：领取是写操作，只有用户显式开启才定时跑。
+	QoderCreditEnabled bool
 }
 
 // Scheduler 调度器。
@@ -71,6 +79,10 @@ type Scheduler struct {
 	// CST 重置（上游增长体系按 CST 自然日刷新，见 travelDay/cstZone）。进程重启即清零
 	// （服务端幂等兜底：重启后当日重复 redeem 会拿 409 正常态，无副作用）。
 	rewardClaimed map[string]string
+
+	// qoderCredit Qoder 每日 Credits 领取按自然日（CST）标记：uid → 当日。
+	// 领取接口幂等（replayed=true），重启后重复领取无副作用。
+	qoderCredit map[string]qoderCreditState
 
 	// checkinMu 串行化签到：定时入口与手动触发互斥，避免同一时刻重复打上游签到接口。
 	checkinMu sync.Mutex
@@ -96,11 +108,17 @@ func New(cfg Config) *Scheduler {
 	if len(cfg.CatHours) == 0 {
 		cfg.CatHours = []int{1}
 	}
+	if len(cfg.GrowthHours) == 0 {
+		cfg.GrowthHours = []int{1}
+	}
+	if len(cfg.QoderCreditHours) == 0 {
+		cfg.QoderCreditHours = []int{10}
+	}
 	// 0/缺省 = 1 条（兼容旧行为：每号每天 1 条上报点亮连登）。
 	if cfg.ActivityReportCount <= 0 {
 		cfg.ActivityReportCount = 1
 	}
-	return &Scheduler{cfg: cfg, adoptTried: make(map[string]string), rewardClaimed: make(map[string]string)}
+	return &Scheduler{cfg: cfg, adoptTried: make(map[string]string), rewardClaimed: make(map[string]string), qoderCredit: make(map[string]qoderCreditState)}
 }
 
 // checkinRefreshSkew 签到前判定"token 是否临近过期"的时间窗口（10 分钟）。
@@ -154,6 +172,8 @@ const (
 	taskKeepalive
 	taskSchool
 	taskCat
+	taskGrowth
+	taskQoderCredit
 )
 
 // nextWake 返回 now 之后最近的唤醒时刻，以及该时刻需要执行的全部任务。
@@ -182,6 +202,12 @@ func (s *Scheduler) nextWake(now time.Time) (time.Time, []taskKind) {
 	}
 	if !s.cfg.CatDisabled {
 		slots = append(slots, slot{nextFire(now, s.cfg.CatHours), taskCat})
+	}
+	if s.cfg.GrowthEnabled {
+		slots = append(slots, slot{nextFire(now, s.cfg.GrowthHours), taskGrowth})
+	}
+	if s.cfg.QoderCreditEnabled {
+		slots = append(slots, slot{nextFire(now, s.cfg.QoderCreditHours), taskQoderCredit})
 	}
 	var earliest time.Time
 	for _, sl := range slots {
@@ -289,6 +315,10 @@ func (s *Scheduler) dispatch(ctx context.Context, k taskKind) {
 		s.RunSchoolNow()
 	case taskCat:
 		s.RunCatNow()
+	case taskGrowth:
+		s.RunGrowthNow()
+	case taskQoderCredit:
+		s.runQoderCredit(ctx)
 	}
 }
 
@@ -421,7 +451,18 @@ func (s *Scheduler) CheckinAll() ([]CheckinOutcome, error) {
 // 两边共用同一个实现，免得以后只改一处又漂移。
 //
 // ExpiringSoonWindow<=0 时退化为纯总量（与引入分桶前一致）。
+// refreshBalance 查一个号的积分余额并写回号池（总量 + 快过期分桶），返回是否成功。
+//
+// 按 producer 分两条路：WorkBuddy 走 billing/user-resource（含 CycleEndTime 分桶）；
+// Qoder 走 /api/v2/quota/usage（credits + expiresAt）。两条路都把结果写进同一组
+// pool 字段（credits / creditsExpiring / creditsUrgent），所以 pick 的「快过期优先」
+// 两层硬分层对所有来源一视同仁——不再只有 WorkBuddy 的积分参与路由。
+//
+// ExpiringSoonWindow<=0 时退化为纯总量（Qoder 同理）。
 func (s *Scheduler) refreshBalance(uid string, a *auth.Auth, oc *CheckinOutcome) bool {
+	if a != nil && a.Producer() == upstream.ProducerQoder {
+		return s.refreshQoderBalance(uid, a, oc)
+	}
 	remain, buckets, err := s.cfg.Upstream.UserResourceDetailed(
 		a, s.cfg.ExpiringSoonWindow, s.cfg.ExpiringUrgentWindow)
 	if err != nil {
@@ -436,7 +477,27 @@ func (s *Scheduler) refreshBalance(uid string, a *auth.Auth, oc *CheckinOutcome)
 	return true
 }
 
-// joinDetail 拼接多段原因，避免后一段覆盖前一段的失败信息。
+// refreshQoderBalance 读 Qoder 的 credits 余额并写回号池。
+//
+// Qoder 的 100 Credits 活动 30 天有效，expiresAt 直接来自上游；按同一两级窗口
+// （临近 ExpiringSoonWindow / 紧急 ExpiringUrgentWindow）分桶，让「快过期先用」
+// 对 Qoder 也生效。查询失败不把账号判死（Qoder 可能暂时 5xx），只记日志。
+func (s *Scheduler) refreshQoderBalance(uid string, a *auth.Auth, oc *CheckinOutcome) bool {
+	q, err := s.cfg.Upstream.QoderQuotaUsage(context.Background(), a)
+	if err != nil {
+		log.Printf("qoder quota %s: %v", logfmt.Label(uid, oc.Nickname), err)
+		return false
+	}
+	remain := q.Remaining()
+	s.cfg.Pool.ReenableIfCredits(uid, remain)
+	// 用上游权威总额校正批次账本：上游少了 = 已消耗，FIFO 扣最早到期批次；
+	// 上游多了 = 长期额度，不进批次（不会被误标成快过期）。
+	// 随后 expiring/urgent 由批次重算（窗口与 scheduler 同源）。
+	s.cfg.Pool.SyncCredits(uid, remain)
+	oc.Credits = &remain
+	return true
+}
+
 func joinDetail(existing, add string) string {
 	if existing == "" {
 		return add

@@ -204,6 +204,10 @@ type entry struct {
 	// 持久化（stateAccount.ModelCosts，P1-anti-monopoly）：重启后成本知识保留；
 	// 落盘/恢复按 modelCostTTL 惰性过滤，陈旧观测不复活（同 modelCooldowns 口径）。
 	modelCost map[string]modelCostEntry
+
+	// creditBatches 按批到期的积分账本（见 creditbatch.go）。空 = 该来源没有分项到期概念
+	// （WorkBuddy 由套餐 CycleEndTime 直接分桶），此时 expiring/urgent 全由上游口径决定。
+	creditBatches []CreditBatch
 }
 
 // modelCostOf 返回该账号在指定 model 上的有效成本观测；无观测或观测过期返回 ok=false。
@@ -428,6 +432,9 @@ type stateAccount struct {
 	// 陈旧价格不复活）；恢复侧剔除非法值（负 per1k/零 LastSeen 的结构破损条目）。
 	// 与运行态 modelCostEntry 字段一一对应（单一表示，内存与落盘同构不搞两套）。
 	ModelCosts map[string]stateModelCost `json:"model_costs,omitempty"`
+	// CreditBatches 按批到期积分账本（见 creditbatch.go）。持久化：跨重启不失忆
+	// 「哪一批先到期」，否则重启后快过期偏好归零、奖励积分可能白作废。
+	CreditBatches []CreditBatch `json:"credit_batches,omitempty"`
 }
 
 // stateModelCooldown 单个 (账号, 模型) 的 6004 独立冷却持久化记录，与运行态

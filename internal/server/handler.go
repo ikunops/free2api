@@ -110,6 +110,19 @@ type Config struct {
 	// /admin/credits 据此额外标出「更紧急」的部分；0 = 不算紧急档。
 	ExpiringUrgent time.Duration
 
+	// GrowthScan / GrowthClaim / GrowthRun / GrowthRunAccount 成长任务面板回调
+	// （由 gateway 注入 scheduler）。
+	// 返回具体 scheduler 结果类型，避免 server 反向依赖 scheduler。
+	// nil = 嵌入式/测试形态不提供成长任务管理。
+	GrowthScan       func(context.Context) (any, error)
+	GrowthClaim      func(context.Context, bool) (any, error)
+	GrowthRun        func(context.Context) (any, error)
+	GrowthRunAccount func(context.Context, string, string) (any, error)
+
+	// QoderCreditRun Qoder「每天领 100 Credits」手动触发（由 gateway 注入 scheduler）。
+	// nil = 不提供该管理入口。
+	QoderCreditRun func(context.Context) (any, error)
+
 	// Shutdown 触发进程优雅停机（由 cmd/server 注入 ctx 的 cancel）。
 	//
 	// 为什么要有这个端点：桌面控制台（cmd/desktop）可能代理到一个**别的进程**起的
@@ -237,6 +250,20 @@ func NewHandler(cfg Config) *Handler {
 		// 定时任务可见性（读 config.json schedule 段）+ 开关（写回配置，重启生效）。
 		h.mux.HandleFunc("GET /admin/schedule", h.withLocalOrAuth(h.adminScheduleGet))
 		h.mux.HandleFunc("POST /admin/schedule", h.withLocalOrAuth(h.adminSchedulePut))
+		// 成长任务：扫描只读；领取默认 dry-run，显式 dry_run=false 才写上游。
+		if h.cfg.GrowthScan != nil && h.cfg.GrowthClaim != nil {
+			h.mux.HandleFunc("GET /admin/growth/tasks", h.withLocalOrAuth(h.adminGrowthTasks))
+			h.mux.HandleFunc("POST /admin/growth/claim", h.withLocalOrAuth(h.adminGrowthClaim))
+			if h.cfg.GrowthRun != nil {
+				h.mux.HandleFunc("POST /admin/growth/run", h.withLocalOrAuth(h.adminGrowthRun))
+			}
+		}
+		if h.cfg.GrowthRunAccount != nil {
+			h.mux.HandleFunc("POST /admin/growth/accounts/{uid}/run", h.withLocalOrAuth(h.adminGrowthRunAccount))
+		}
+		if h.cfg.QoderCreditRun != nil {
+			h.mux.HandleFunc("POST /admin/qoder/credit/run", h.withLocalOrAuth(h.adminQoderCreditRun))
+		}
 		// 改网关密钥（生成/设置/清空）：落盘 config.json，重启生效。
 		// 必须 withLocalOrAuth 而不是 withAuth —— 一把还没生效的密钥无法鉴权自己。
 		h.mux.HandleFunc("POST /admin/api-key", h.withLocalOrAuth(h.adminAPIKeyPut))
@@ -254,6 +281,14 @@ func NewHandler(cfg Config) *Handler {
 	h.mux.HandleFunc("GET /{$}", h.webuiPage)
 	h.mux.HandleFunc("GET /management.html", h.webuiPage)
 	h.mux.HandleFunc("GET /healthz", h.healthz)
+	// 启动预热一次余额：ZCode 的 credits 只能从 /admin/credits 链路读到（套餐
+	// token 不在反代凭据里），不预热则重启后池里恒 0，硬冷却永远解不开。
+	// 延迟 3s 让监听先就绪；失败只影响本轮，页面刷新会再触发。
+	go func() {
+		defer func() { _ = recover() }()
+		time.Sleep(3 * time.Second)
+		h.creditsSnapshot(true)
+	}()
 	return h
 }
 
@@ -538,6 +573,11 @@ func (h *Handler) modelKnown(realm, producer, bare string) bool {
 			return true
 		}
 	}
+	if producer == "" || producer == upstream.ProducerQoder {
+		if containsModelID(h.fetchQoderCatalog(), bare) {
+			return true
+		}
+	}
 	return false
 }
 
@@ -581,6 +621,11 @@ func (h *Handler) modelFree(realm, producer, bare string) bool {
 	}
 	if producer == "" || producer == upstream.ProducerKilo {
 		if containsFreeModel(kiloCatalogSnapshot(), bare) {
+			return true
+		}
+	}
+	if producer == "" || producer == upstream.ProducerQoder {
+		if containsFreeModel(qoderCatalogSnapshot(), bare) {
 			return true
 		}
 	}
@@ -773,16 +818,19 @@ func (h *Handler) modelList() []map[string]any {
 	if h.producerAllowed(upstream.ProducerZCode) {
 		zcodeModels = h.fetchZCodeCatalog()
 	}
-	// 对外只列号池**真的有额度**的 zcode 模型：上游 /models 是整家厂商的目录（所有 GLM
-	// 型号），号池里的号套餐常常只覆盖其中一两个——列出去就等于承诺「这个模型能调」，让
-	// 客户端选到一个必失败的模型是更差的体验。用户显式勾进发布清单的照旧列出（白名单即
-	// 用户意图，覆盖这条收敛）；一条额度信息都还没读到过时也不收敛（宁可多列，不假装没有）。
+	// 对外先按套餐权益收敛，再用「明确负证据」收窄。未知 / 从未验证 / 证据过期
+	// 不能直接藏模型，否则新号会陷入死锁：模型不发布 → 没有第一次成功 → 永远无 route。
+	// 显式白名单只能决定“发布哪几条”，不能绕过权益或已确认的不可路由性。
 	zcEnt, zcKnown := h.zcodeEntitledModels()
+	zcBlocked, _, zcBlockedKnown := zcodeBlockedModels()
 	for _, mi := range zcodeModels {
 		if !h.publishAllows(published, known, "cn", upstream.ProducerZCode, mi.ID) {
 			continue
 		}
-		if published == nil && zcKnown && !zcEnt[mi.ID] {
+		if zcKnown && !zcEnt[mi.ID] {
+			continue
+		}
+		if zcBlockedKnown && zcBlocked[mi.ID] {
 			continue
 		}
 		// 池级可服务性：与 cn 段同一口径（zcode 段的 1211「模型不存在」同样权威）。
@@ -868,6 +916,42 @@ func (h *Handler) modelList() []map[string]any {
 			entry["max_output_tokens"] = mo
 		}
 		entry = h.applyModelInfoFields(entry, mi)
+		out = append(out, entry)
+	}
+	// qoder（Qoder CN）模型名单：与前面几段同构——目录实时从上游拉（1h 缓存），
+	// modelIDFor 带 "qoder" 段，客户端整串回传即路由固定到 qoder 号池。
+	var qoderModels []upstream.ModelInfo
+	if h.producerAllowed(upstream.ProducerQoder) {
+		qoderModels = h.fetchQoderCatalog()
+	}
+	for _, mi := range qoderModels {
+		if !h.publishAllows(published, known, "cn", upstream.ProducerQoder, mi.ID) {
+			continue
+		}
+		if h.modelDead.active("cn", upstream.ProducerQoder, mi.ID) {
+			continue
+		}
+		entry := map[string]any{
+			"id":       h.modelIDFor("cn", upstream.ProducerQoder, mi.ID, mi.Credits),
+			"object":   "model",
+			"created":  1753600000,
+			"owned_by": upstream.ProducerQoder,
+		}
+		if ctx, ok := upstream.ContextWindowListingV4Known(mi.ID, mi.DevBase, mi.ContextWindow, h.cfg.Upstream.HTTP); ok {
+			entry["context_length"] = ctx
+		}
+		if mo, ok := upstream.MaxOutputTokensListingV4For(mi.ID, mi.DevBase, mi.MaxTokens, h.cfg.Upstream.HTTP); ok {
+			entry["max_output_tokens"] = mo
+		}
+		entry = h.applyModelInfoFields(entry, mi)
+		// effort 能力透出（与 CN/zcode 段同口径）：远端 supportedEfforts 权威，
+		// 客户端据此可发现档位。缺声明时省略字段，不编造。
+		if len(mi.Efforts) > 0 {
+			entry["reasoning_supported_efforts"] = mi.Efforts
+			if mi.DefaultEffort != "" {
+				entry["reasoning_default_effort"] = mi.DefaultEffort
+			}
+		}
 		out = append(out, entry)
 	}
 	// global 模型名单：仅 GlobalEnabled=true 时列出（逃生门）。
@@ -1122,16 +1206,39 @@ func (h *Handler) availableOutputModels() []map[string]any {
 		infos    []upstream.ModelInfo
 	}
 	// zcode 的 /models 是**整家厂商的目录**（所有 GLM 型号），不等于号池里的号能跑什么
-	// （周末活动只送 glm-5.3-flash，目录照样列 11 个）。所以每个条目额外带 entitled 标
-	// 记：前端把没额度的收进折叠区并标「未授权」，对外 /v1/models 也据此收敛。workbuddy
-	// 的目录本身就是账号口径，恒为 true。
+	// （周末活动只送 glm-5.3-flash，目录照样列 11 个）；套餐有权益也不等于静态反代
+	// 配额仍有效。所以每条同时带 entitled 与 route_available：前端保留整份目录供诊断。
+	// route_available=false 只在「所有有权益号都有近期明确失败证据」时出现；
+	// unknown/过期仍可勾选并发布一次，避免新号永远等不到第一次成功。
 	zcEnt, zcKnown := h.zcodeEntitledModels()
-	for _, g := range []group{
-		{"workbuddy", h.fetchDynamicModels()},
-		{upstream.ProducerZCode, h.fetchZCodeCatalog()},
-		{upstream.ProducerOpenCode, h.fetchOpenCodeCatalog()},
-		{upstream.ProducerKilo, h.fetchKiloCatalog()},
-	} {
+	zcBlocked, zcodeRouteReasons, zcBlockedKnown := zcodeBlockedModels()
+	zcodeRouteForOutput := func(id string) (bool, string) {
+		if !zcBlockedKnown || !zcBlocked[id] {
+			return true, ""
+		}
+		reason := zcodeRouteReasons[id]
+		if reason == "" {
+			reason = "no route-ready account for this model"
+		}
+		return false, reason
+	}
+	groups := make([]group, 0, 4)
+	if h.producerAllowed("workbuddy") {
+		groups = append(groups, group{"workbuddy", h.fetchDynamicModels()})
+	}
+	if h.producerAllowed(upstream.ProducerZCode) {
+		groups = append(groups, group{upstream.ProducerZCode, h.fetchZCodeCatalog()})
+	}
+	if h.producerAllowed(upstream.ProducerOpenCode) {
+		groups = append(groups, group{upstream.ProducerOpenCode, h.fetchOpenCodeCatalog()})
+	}
+	if h.producerAllowed(upstream.ProducerKilo) {
+		groups = append(groups, group{upstream.ProducerKilo, h.fetchKiloCatalog()})
+	}
+	if h.producerAllowed(upstream.ProducerQoder) {
+		groups = append(groups, group{upstream.ProducerQoder, h.fetchQoderCatalog()})
+	}
+	for _, g := range groups {
 		for _, mi := range g.infos {
 			if mi.ID == "" {
 				continue
@@ -1141,8 +1248,13 @@ func (h *Handler) availableOutputModels() []map[string]any {
 				pid = g.producer
 			}
 			entitled := true
-			if g.producer == upstream.ProducerZCode && zcKnown {
-				entitled = zcEnt[mi.ID]
+			routeAvailable := true
+			routeReason := ""
+			if g.producer == upstream.ProducerZCode {
+				if zcKnown {
+					entitled = zcEnt[mi.ID]
+				}
+				routeAvailable, routeReason = zcodeRouteForOutput(mi.ID)
 			}
 			key := modelKey(g.producer, mi.ID)
 			// selected = 「这条现在真的会发出去吗」，口径必须与 modelList 完全一致：
@@ -1150,7 +1262,7 @@ func (h *Handler) availableOutputModels() []map[string]any {
 			// 所以勾选态要如实为 false——否则面板一打开就显示「未授权也全勾着」，用户随手
 			// 一保存就把它们写进白名单，反而真的把 11 条全发出去。
 			selected := h.publishAllows(sel, known, "cn", g.producer, mi.ID)
-			if g.producer == upstream.ProducerZCode && sel == nil && zcKnown && !entitled {
+			if g.producer == upstream.ProducerZCode && (!entitled || !routeAvailable) {
 				selected = false
 			}
 			e := map[string]any{
@@ -1164,6 +1276,12 @@ func (h *Handler) availableOutputModels() []map[string]any {
 				// 管理页「只看免费」靠它筛行：opencode Zen 的目录是整家厂商的（79 个），
 				// 用户实际能用的是免费层那一小撮，不筛就得在 79 行里翻。
 				"free": mi.Free,
+			}
+			if g.producer == upstream.ProducerZCode {
+				e["route_available"] = routeAvailable
+				if routeReason != "" {
+					e["route_reason"] = routeReason
+				}
 			}
 			if mi.Name != "" {
 				e["name"] = mi.Name
@@ -1186,7 +1304,7 @@ func (h *Handler) availableOutputModels() []map[string]any {
 	// grok-4.7 …）。不列进来，用户在清单里看不见它们，一保存白名单就会把国际版独有的
 	// 型号静默砍掉。key 用 "global:<id>"，与 CN 的同名型号（fast-model、glm-5.3 …）
 	// 各留一把开关，避免「勾了国内版把国际版一起放开」。
-	if h.cfg.GlobalEnabled {
+	if h.cfg.GlobalEnabled && h.producerAllowed("workbuddy") {
 		gids, gacct := h.fetchGlobalModels()
 		ginfos := map[string]upstream.ModelInfo{}
 		for _, gi := range h.cfg.Upstream.FetchGlobalModelInfos(gacct) {
@@ -1229,8 +1347,9 @@ func (h *Handler) availableOutputModels() []map[string]any {
 			out = append(out, e)
 		}
 	}
-	// 有额度、但上游目录里没列出来的型号（少见）也得让用户勾得到，否则「有额度却发不出去」。
-	if zcKnown {
+	// 有额度、但上游目录里没列出来的型号（少见）也得让用户勾得到；明确不可路由的
+	// 也保留为诊断行（selected=false），未知仍允许首次验证。
+	if zcKnown && h.producerAllowed(upstream.ProducerZCode) {
 		seen := map[string]bool{}
 		for _, e := range out {
 			if p, _ := e["producer"].(string); p == upstream.ProducerZCode {
@@ -1248,13 +1367,22 @@ func (h *Handler) availableOutputModels() []map[string]any {
 		sort.Strings(extra)
 		for _, id := range extra {
 			key := modelKey(upstream.ProducerZCode, id)
+			routeAvailable, routeReason := zcodeRouteForOutput(id)
+			selected := h.publishAllows(sel, known, "cn", upstream.ProducerZCode, id)
+			if !routeAvailable {
+				selected = false
+			}
 			e := map[string]any{
-				"id":       id,
-				"key":      key,
-				"full_id":  h.modelIDFor("cn", upstream.ProducerZCode, id, ""),
-				"producer": upstream.ProducerZCode,
-				"selected": h.publishAllows(sel, known, "cn", upstream.ProducerZCode, id),
-				"entitled": true,
+				"id":              id,
+				"key":             key,
+				"full_id":         h.modelIDFor("cn", upstream.ProducerZCode, id, ""),
+				"producer":        upstream.ProducerZCode,
+				"selected":        selected,
+				"entitled":        true,
+				"route_available": routeAvailable,
+			}
+			if routeReason != "" {
+				e["route_reason"] = routeReason
 			}
 			// 这些条目没有上游 ModelInfo（目录里根本没列），上下文交给四级查找链兜底。
 			h.decorateModelEntry(e, upstream.ModelInfo{ID: id}, "cn", upstream.ProducerZCode, sel, known)
@@ -1350,6 +1478,7 @@ func (h *Handler) fetchZCodeCatalog() []upstream.ModelInfo {
 	// 只试 3 个号是收窄的边界：这不是聊天路径，不值得为目录轮转整个池；但也不能
 	// 因为一次坏号就假装这家上游不存在。失败原因经 WARN 落日志，不再静默。
 	tried := map[string]bool{}
+
 	var lastErr error
 	attempts := 0
 	for attempts < zcodeCatalogMaxAttempts {
@@ -1425,6 +1554,7 @@ func (h *Handler) fetchOpenCodeCatalog() []upstream.ModelInfo {
 	opencodeCatalogCache.RUnlock()
 
 	tried := map[string]bool{}
+
 	var lastErr error
 	attempts := 0
 	for attempts < opencodeCatalogMaxAttempts {
@@ -1495,6 +1625,7 @@ func (h *Handler) fetchKiloCatalog() []upstream.ModelInfo {
 	kiloCatalogCache.RUnlock()
 
 	tried := map[string]bool{}
+
 	var lastErr error
 	attempts := 0
 	for attempts < kiloCatalogMaxAttempts {
@@ -1530,6 +1661,72 @@ func (h *Handler) fetchKiloCatalog() []upstream.ModelInfo {
 	return nil
 }
 
+// qoderCatalogCache Qoder 模型目录缓存：1h TTL + 5min 负缓存，与 zcode/opencode/kilo
+// 同形。上游是每账号一份目录（COSY 签名），所以缓存的是「第一个拉通的号」的清单。
+var qoderCatalogCache struct {
+	sync.RWMutex
+	infos    []upstream.ModelInfo
+	fetched  time.Time
+	lastFail time.Time
+}
+
+const qoderCatalogTTL = time.Hour
+
+// qoderCatalogMaxAttempts 目录拉取最多试几个号（与 zcode 同口径）。
+const qoderCatalogMaxAttempts = 3
+
+// fetchQoderCatalog 从池中任一健康 qoder 号拉上游目录，缓存 1h。
+// 失败只进负缓存，不 NoteError——列模型失败 ≠ chat 通道坏了。
+func (h *Handler) fetchQoderCatalog() []upstream.ModelInfo {
+	qoderCatalogCache.RLock()
+	if len(qoderCatalogCache.infos) > 0 && time.Since(qoderCatalogCache.fetched) < qoderCatalogTTL {
+		out := qoderCatalogCache.infos
+		qoderCatalogCache.RUnlock()
+		return out
+	}
+	if !qoderCatalogCache.lastFail.IsZero() && time.Since(qoderCatalogCache.lastFail) < modelsFetchFailCooldown {
+		out := qoderCatalogCache.infos
+		qoderCatalogCache.RUnlock()
+		return out
+	}
+	qoderCatalogCache.RUnlock()
+
+	tried := map[string]bool{}
+
+	var lastErr error
+	attempts := 0
+	for attempts < qoderCatalogMaxAttempts {
+		acct := h.cfg.Pool.PickExcludingForProducerRealm(tried, "", upstream.ProducerQoder, "")
+		if acct == nil {
+			break
+		}
+		attempts++
+		tried[acct.UID] = true
+		infos, err := h.cfg.Upstream.QoderCatalogModels(context.Background(), acct)
+		if err == nil && len(infos) > 0 {
+			qoderCatalogCache.Lock()
+			qoderCatalogCache.infos = infos
+			qoderCatalogCache.fetched = time.Now()
+			qoderCatalogCache.lastFail = time.Time{}
+			qoderCatalogCache.Unlock()
+			return infos
+		}
+		if err != nil {
+			lastErr = err
+		} else {
+			lastErr = fmt.Errorf("上游返回空清单")
+		}
+	}
+	if attempts == 0 {
+		return nil
+	}
+	log.Printf("WARN: [server] qoder 模型目录拉取失败（已试 %d 个号）：%v", attempts, lastErr)
+	qoderCatalogCache.Lock()
+	qoderCatalogCache.lastFail = time.Now()
+	qoderCatalogCache.Unlock()
+	return nil
+}
+
 // modelOwner 推断某裸模型名该走哪家上游。返回 "" = 不唯一/不确定，按 workbuddy。
 //
 // 判据只有一条：**zcode 目录里有、workbuddy 目录里没有** → zcode。两家都有 →
@@ -1552,14 +1749,18 @@ func (h *Handler) modelOwnerEx(bare string) (producer string, ambiguous bool) {
 	oc := h.fetchOpenCodeCatalog()
 	// 两家静态目录都没接进来时直接归 workbuddy，**不拉 CN 目录**——与接入这两家之前的行为一致（那时 fetchZCodeCatalog 为空即早返回）。
 	// fetchDynamicModels 会打上游探测，在「只有 workbuddy 一家」的常见形态下没必要为每次裸名解析付这笔探测。
-	if len(zc) == 0 && len(oc) == 0 {
+	// qoder 与 kilo 同属「静态目录」，一起参与早返回判断（否则只有 qoder 号时可服务却永远
+	// 推断不到归属，裸名请求会落到 workbuddy 池）。
+	kl := h.fetchKiloCatalog()
+	qd := h.fetchQoderCatalog()
+	if len(zc) == 0 && len(oc) == 0 && len(kl) == 0 && len(qd) == 0 {
 		return "", false
 	}
 	inWB := containsModelID(h.fetchDynamicModels(), bare)
 	inZC := len(zc) > 0 && containsModelID(zc, bare)
 	inOC := len(oc) > 0 && containsModelID(oc, bare)
-	kl := h.fetchKiloCatalog()
 	inKL := len(kl) > 0 && containsModelID(kl, bare)
+	inQD := len(qd) > 0 && containsModelID(qd, bare)
 	// 数「目录里有这个裸名的家数」：workbuddy 也是一家（与接入 opencode 之前的口径
 	// 一致——那时 inWB&&inZC 就判歧义）。0 家 → 按 workbuddy（默认，不算歧义）；
 	// 1 家且是 workbuddy → 同样按 workbuddy；1 家是别家 → 确定归它；≥2 家 → 真歧义。
@@ -1579,6 +1780,10 @@ func (h *Handler) modelOwnerEx(bare string) (producer string, ambiguous bool) {
 	if inKL {
 		n++
 		owner = upstream.ProducerKilo
+	}
+	if inQD {
+		n++
+		owner = upstream.ProducerQoder
 	}
 	switch {
 	case n == 0:
@@ -1783,7 +1988,24 @@ func (h *Handler) chatEndpoint(w http.ResponseWriter, r *http.Request, proto cha
 	defer st.done()
 
 	tried := map[string]bool{}
+
 	var lastErr error
+	// ZCode Start Plan 的账号权益门控：已知无 glm-5.3-flash 权益的号直接排除。
+	// 这些号对 Start Plan 会返回 200 + 0 帧，不能等到 handler 开始写 SSE 后才发现。
+	if producer == upstream.ProducerZCode && strings.EqualFold(bareModel, "glm-5.3-flash") {
+		for _, st := range h.cfg.Pool.List() {
+			if st.Producer != upstream.ProducerZCode {
+				continue
+			}
+			if ok, known := zcodeStartAccountEntitled(st.UID, bareModel); known && !ok {
+				tried[st.UID] = true
+			}
+		}
+	}
+	// zcodeNoRoute 记录本轮是否因 ZCode 静态凭据整池不可路由而没有候选。
+	// 该状态必须在末端显式映射为 429，不能只写在 st.status 上——末端响应
+	// 使用独立局部变量，否则会退回笼统的 503 no_healthy_account。
+	zcodeNoRoute := false
 
 	// 会话粘性：从请求体提取会话键并解析绑定号（找不到/无效则 stickyUID 为空，走普通轮换）。
 	// 按模型解析：同一个会话可能换模型，绑定号若在当前模型上被 6004 限额（对其他模型
@@ -1959,6 +2181,13 @@ func (h *Handler) chatEndpoint(w http.ResponseWriter, r *http.Request, proto cha
 		}
 		if acct == nil {
 			st.status = http.StatusServiceUnavailable
+			// ZCode 的静态凭据可能整池失效（1113 余额/套餐、401 session），而客户端
+			// 套餐本身仍可用。有 ZCode 号但没有一条 route 证据时，明确报 429
+			// insufficient_quota，别把“凭据没配额”误导成“网关暂时没号”。
+			if producer == upstream.ProducerZCode && h.poolHasZCode() && !h.zcodeAnyRouteAvailable() {
+				st.status = http.StatusTooManyRequests
+				zcodeNoRoute = true
+			}
 			break
 		}
 		// 占用在途名额：Pick 已跳过满额账号，此处 CAS 兜底并发抢名额的竞态。
@@ -2179,6 +2408,10 @@ func (h *Handler) chatEndpoint(w http.ResponseWriter, r *http.Request, proto cha
 			sErr := sink.Stream(w, stats, upstream.FrameHintFunc(func() upstream.HintContext {
 				return h.hintContext(bareModel, reqHasImage)
 			}))
+			if sErr == nil && acct.Producer() == upstream.ProducerZCode {
+				// 只有完整 SSE 成功结束才把静态反代标成可路由；上游 200 头 / 空流都不算。
+				markZCodeRouteAvailable(acct.UID)
+			}
 			if upstream.IsEmptyStreamError(sErr) {
 				// 上游 200 但空流（0 有效帧）：StreamHint 已写 error 帧 + [DONE]
 				// 兜底（HTTP 头已发出只能 200），但这是上游缺陷不是成功——日志/
@@ -2236,6 +2469,10 @@ func (h *Handler) chatEndpoint(w http.ResponseWriter, r *http.Request, proto cha
 		}
 		writeJSON(w, http.StatusOK, out)
 		st.status = http.StatusOK
+		if acct.Producer() == upstream.ProducerZCode {
+			// 非流式同样以 Aggregate + 出口编码全部成功为证据，而不是仅凭上游状态码。
+			markZCodeRouteAvailable(acct.UID)
+		}
 		st.toks = completionTokens(resp)
 		// 成本账本（非流式）：从聚合响应的 usage 取 credit 与 token 总数。
 		if credit, total, ok := usageCreditTotal(resp); ok {
@@ -2297,10 +2534,31 @@ func (h *Handler) chatEndpoint(w http.ResponseWriter, r *http.Request, proto cha
 				msg = "waf ip-level block: upstream firewall is blocking the gateway IP, rotation stopped; retry after the block window expires"
 			}
 		}
+		// ZCode 的 1113 / 401 是“静态凭据没有上游配额”或“会话失效”，不是
+		// 普通无健康号。保留上游原文，同时用 429 insufficient_quota 让客户端停止
+		// 无意义重试；套餐在 ZCode 客户端内可能仍然可用。
+		if producer == upstream.ProducerZCode &&
+			(ue.Kind == upstream.ErrHardCredit || ue.Kind == upstream.ErrSessionDead) {
+			status = http.StatusTooManyRequests
+			code = "insufficient_quota"
+			hint = "the ZCode client plan may still work inside the ZCode app, but this gateway static route has no upstream quota or the session is expired; import a valid static credential before retrying"
+		}
 		if s := strings.TrimSpace(ue.Msg); s != "" {
 			// 上游原文优先：透传 code/msg/requestId，不拼接本地前缀。
 			msg = s
 		}
+	}
+	// 没有上游错误（例如号池里所有 ZCode 号都已冷却）时，lastErr 为空，
+	// 上面的 ue 分支不会执行；此时仍要把“整池静态 route 不可用”映射成
+	// 429，而不是笼统的 503。若之前已有传输层错误，保留原来的 503 语义。
+	if lastErr == nil && zcodeNoRoute {
+		status = http.StatusTooManyRequests
+		code = "insufficient_quota"
+		msg = "zcode static API credentials are unavailable (upstream 1113/insufficient balance or session expired)"
+		hint = "the ZCode client plan may still work inside the ZCode app, but this gateway static route has no upstream quota or the session is expired; import a valid static credential before retrying"
+	}
+	if status == http.StatusTooManyRequests && code == "insufficient_quota" && msg == "all accounts are temporarily unavailable, please retry later" {
+		msg = "zcode static API credentials are unavailable (upstream 1113/insufficient balance or session expired)"
 	}
 	writeOpenAIErrorHint(w, status, code, msg, hint)
 	st.status = status
@@ -2412,6 +2670,14 @@ func rotateBackoff(i int, ctx context.Context) bool {
 // 恢复出口：CoolSoft/CoolHard 各自到期自动恢复；熔断按其指数退避截止到期；
 // 成功（NoteSuccess）清 fails/熔断；签到解冻（ReenableIfCredits→reviveCoolingLocked）只清冷却，不动熔断。
 func (h *Handler) applyErrorPolicy(uid string, kind upstream.ErrKind, body, model string, uerr *upstream.Error) {
+	if a := h.cfg.Pool.AuthByUID(uid); a != nil && a.Producer() == upstream.ProducerZCode {
+		switch kind {
+		case upstream.ErrHardCredit:
+			markZCodeRouteUnavailable(uid, "upstream 1113 insufficient balance")
+		case upstream.ErrSessionDead:
+			markZCodeRouteUnavailable(uid, "upstream 401/session dead")
+		}
+	}
 	switch kind {
 	case upstream.ErrHardCredit:
 		// 402 + 余额关键词即积分耗尽：同步冷却到次日 04:00（签到任务 09/21 点恢复），
@@ -2624,6 +2890,15 @@ func opencodeCatalogSnapshot() []upstream.ModelInfo {
 		return nil
 	}
 	return opencodeCatalogCache.infos
+}
+
+func qoderCatalogSnapshot() []upstream.ModelInfo {
+	qoderCatalogCache.RLock()
+	defer qoderCatalogCache.RUnlock()
+	if len(qoderCatalogCache.infos) == 0 || time.Since(qoderCatalogCache.fetched) >= qoderCatalogTTL {
+		return nil
+	}
+	return qoderCatalogCache.infos
 }
 
 func kiloCatalogSnapshot() []upstream.ModelInfo {

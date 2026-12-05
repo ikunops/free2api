@@ -203,7 +203,13 @@ func (p *Pool) NoteModelCost(uid, model string, credit float64, tokens int) {
 			d = e.credits // 钳 0：扣穿（对账延迟/消费早于记账）不产生负余额
 		}
 		e.credits -= d
-		if e.creditsExpiring > 0 {
+		// 有批次账本时按最早到期先烧（Qoder 这类上游不给分项到期的来源），
+		// 扣完由 recalcExpiringLocked 重算 expiring/urgent；无批次保持原有
+		// 「按现有档位等比扣减」逻辑（WorkBuddy / global 行为零变化）。
+		if len(e.creditBatches) > 0 {
+			p.consumeBatchesFIFO(e, d)
+			p.recalcExpiringLocked(e, time.Now())
+		} else if e.creditsExpiring > 0 {
 			dd := d
 			if dd > e.creditsExpiring {
 				dd = e.creditsExpiring

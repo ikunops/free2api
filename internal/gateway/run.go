@@ -11,6 +11,7 @@ import (
 	"log"
 	"net/http"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -143,6 +144,9 @@ func Start(opts Options) (*Instance, error) {
 	p.SetSoftRateMax(cfg.SoftRateMaxDur)               // 软冷却指数退避封顶（soft_rate_max，默认 2h）
 	p.SetWeights(cfg.Pool.IdleWeightPerHour, cfg.Pool.IdleWeightMax)
 	p.SetCostExploreInterval(cfg.CostExploreIntervalDur) // costTier 探索窗口（issue #136，默认 30m；0 关停）
+	// 批次账本的重算窗口必须与 scheduler 的 ExpiringSoon/Urgent 同源，否则同一批积分
+	// 会被两套口径轮流标注「快过期」，权重跟着抖。
+	p.SetCreditBatchWindows(cfg.ExpiringSoonDur, cfg.ExpiringUrgentDur)
 
 	// 输出侧配置（模型前缀 / 费率提示）：运行期可改，存 data/output.json。
 	// 必须在 session / handler 之前建好——粘性路由的模型名解析要用它的前缀。
@@ -184,6 +188,8 @@ func Start(opts Options) (*Instance, error) {
 		realIPDialDescription(upstream.RealIPDialPolicy()))
 
 	up := upstream.New()
+	up.GatewayBase = gatewayBaseURL(cfg.Listen)
+	up.GatewayAPIKey = cfg.APIKey
 	// 短 RPC 总时长上限（refresh/checkin/balance/FetchModels），语义不变。
 	up.HTTP.Timeout = time.Duration(cfg.Upstream.TimeoutSeconds) * time.Second
 	// 聊天 SSE 首字节前（响应头）上限：cfg 已 normalize（缺省回落 timeout_seconds）。
@@ -221,6 +227,8 @@ func Start(opts Options) (*Instance, error) {
 		KeepaliveHours:       cfg.Schedule.KeepaliveHours,
 		SchoolHours:          cfg.Schedule.SchoolHours,
 		CatHours:             cfg.Schedule.CatHours,
+		GrowthHours:          cfg.Schedule.GrowthHours,
+		QoderCreditHours:     cfg.Schedule.QoderCreditHours,
 		ActivityReportCount:  cfg.Schedule.ActivityReportCount,
 		ExpiringSoonWindow:   cfg.ExpiringSoonDur,   // 临近档（14d）优先消耗（issue:积分过期）
 		ExpiringUrgentWindow: cfg.ExpiringUrgentDur, // 紧急档（7d）优先于临近档
@@ -230,6 +238,8 @@ func Start(opts Options) (*Instance, error) {
 		KeepaliveDisabled:    !cfg.Schedule.KeepaliveEnabled,
 		SchoolDisabled:       !cfg.Schedule.SchoolEnabled,
 		CatDisabled:          !cfg.Schedule.CatEnabled,
+		GrowthEnabled:        cfg.Schedule.GrowthEnabled,
+		QoderCreditEnabled:   cfg.Schedule.QoderCreditEnabled,
 	})
 	switch {
 	case !cfg.Schedule.CheckinEnabled:
@@ -263,6 +273,11 @@ func Start(opts Options) (*Instance, error) {
 		log.Printf("夜猫子任务已禁用（schedule.cat_enabled=false）")
 	} else {
 		log.Printf("夜猫子任务已启用：%v 点（task_runner.py ALL --yes --only black_cat）", cfg.Schedule.CatHours)
+	}
+	if !cfg.Schedule.GrowthEnabled {
+		log.Printf("成长任务已禁用（schedule.growth_enabled=false，默认）")
+	} else {
+		log.Printf("成长任务已启用：%v 点（扫描 + 领取已完成任务；不会伪造未完成任务）", cfg.Schedule.GrowthHours)
 	}
 
 	// opts.Ctx 为空必须回落 Background：WithCancel(nil) 会拿到一个**已取消**的 ctx，
@@ -311,6 +326,23 @@ func Start(opts Options) (*Instance, error) {
 		// 监听地址回显 + 改端口落点（改完需重启才真正换端口，页面会明说）。
 		Listen:     cfg.Listen,
 		ConfigPath: opts.ConfigPath,
+		// 成长任务面板：扫描只读；领取默认 dry-run。回调由 scheduler 提供，
+		// server 不反向依赖 scheduler 包。
+		GrowthScan: func(ctx context.Context) (any, error) {
+			return scheduler.GrowthTaskSummary(sch.ScanGrowthTasks(ctx)), nil
+		},
+		GrowthClaim: func(ctx context.Context, dryRun bool) (any, error) {
+			return sch.ClaimCompletedGrowthTasks(ctx, dryRun), nil
+		},
+		GrowthRun: func(ctx context.Context) (any, error) {
+			return sch.RunGrowthNowReport(ctx), nil
+		},
+		GrowthRunAccount: func(ctx context.Context, uid, taskCode string) (any, error) {
+			return sch.RunGrowthAccountReport(ctx, uid, taskCode)
+		},
+		QoderCreditRun: func(ctx context.Context) (any, error) {
+			return sch.RunQoderCreditReport(ctx)
+		},
 		// 优雅停机入口（POST /admin/shutdown）：桌面控制台停「别的进程起的」网关时
 		// 走这里，落盘/Flush/关监听全走与信号同一条路径。cancel 是幂等的。
 		Shutdown: cancel,
@@ -350,6 +382,13 @@ func Start(opts Options) (*Instance, error) {
 	cleanups.add(runner.Close)
 
 	go sch.Run(ctx)
+	// Qoder 余额不来自 WorkBuddy 签到：启动后台补拉一次，否则池里 credits 恒 0，
+	// 选号权重与「快过期优先」对 Qoder 不生效。失败只记日志，不阻塞启动。
+	go func() {
+		defer func() { _ = recover() }()
+		time.Sleep(2 * time.Second)
+		sch.RefreshQoderBalancesNow(ctx)
+	}()
 
 	srv := &http.Server{
 		Addr:              cfg.Listen,
@@ -394,6 +433,23 @@ func Start(opts Options) (*Instance, error) {
 	}()
 	ok = true
 	return inst, nil
+}
+
+// gatewayBaseURL 把 config.listen 归一为可供本机 HTTP 客户端访问的 base URL。
+// ":7864" / "0.0.0.0:7864" / "[::]:7864" 一律落到 127.0.0.1；显式主机保持不变。
+func gatewayBaseURL(listen string) string {
+	addr := strings.TrimSpace(listen)
+	if addr == "" {
+		return ""
+	}
+	if strings.HasPrefix(addr, ":") {
+		addr = "127.0.0.1" + addr
+	} else if strings.HasPrefix(addr, "0.0.0.0:") {
+		addr = "127.0.0.1:" + strings.TrimPrefix(addr, "0.0.0.0:")
+	} else if strings.HasPrefix(addr, "[::]:") {
+		addr = "127.0.0.1:" + strings.TrimPrefix(addr, "[::]:")
+	}
+	return "http://" + addr
 }
 
 // metricsLogDirs 网关流水日志可能落在哪几个目录。两种形态都要覆盖：
