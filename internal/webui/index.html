@@ -3156,6 +3156,11 @@ function errHtml(){
     return box("err", "clock", "授权链接已失效", "没有在有效期内检测到登录。链接只能用一次，重新生成一个再试。",
       cancel + '<button class="btn pri" type="button" data-fix="retry">重新生成链接</button>');
   }
+  if (L.err === "expired"){
+    return box("err", "clock", "登录会话已失效",
+      esc(L.errMsg || "网关重启或会话超过 10 分钟，这个对话框已经接不到结果了。重新生成链接再登录一次即可。"),
+      cancel + '<button class="btn pri" type="button" data-fix="retry">重新生成链接</button>');
+  }
   if (L.err === "upstream"){
     return box("err", "warn", "授权服务暂时不可用",
       "没有连上游的授权服务（国内版 codebuddy.cn / 国际版 workbuddy.ai）。多半是网络问题，稍等一下再试。" +
@@ -3242,8 +3247,18 @@ async function pollLogin(){
     schedulePoll(1200);
   } catch (e){
     if (seq !== L.seq) return;
-    // 网络抖动不算失败：记一条 warn 继续等（与 waitHtml 里的 L.warn 提示对应）
-    L.warn = (e && e.message) || String(e);
+    var msg = (e && e.message) || String(e);
+    // 会话失效（网关重启 / 超过 10 分钟）：轮询不可能再成功，必须明确报错并停止。
+    // 之前这里把 404 当网络抖动无限重试，界面永远停在「等待你在浏览器里完成登录」，
+    // 而浏览器那边其实已经显示登录成功——用户完全看不出发生了什么。
+    if (/^404\b/.test(msg) || msg.indexOf("登录会话不存在") >= 0){
+      stopWait();
+      L.busy = false; L.err = "expired"; L.errMsg = "这个登录会话已失效（网关重启或超过 10 分钟），请重新生成链接再登录一次";
+      drawDialog(); focusDialog(); announce("登录会话已失效");
+      return;
+    }
+    // 其余才是真的网络抖动：记一条 warn 继续等（与 waitHtml 里的 L.warn 提示对应）
+    L.warn = msg;
     drawDialog();
     schedulePoll(2000);
   }
