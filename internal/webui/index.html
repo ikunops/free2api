@@ -2831,6 +2831,21 @@ function startLogin(stage, trigger){
 
 function announce(msg){ var el = $("#dlgLive"); if (el) el.textContent = msg; }
 
+// copyFallback 剪贴板不可用时的回退：临时 textarea + execCommand("copy")。
+// 网关跑在 127.0.0.1（http）时 navigator.clipboard 在部分浏览器里是 undefined，
+// 没有这条回退「复制授权链接」会静默失败——正是用户反馈的现象。
+function copyFallback(text){
+  try {
+    var ta = document.createElement("textarea");
+    ta.value = text; ta.setAttribute("readonly", "");
+    ta.style.position = "fixed"; ta.style.top = "-1000px";
+    document.body.appendChild(ta); ta.select();
+    var ok = document.execCommand("copy");
+    document.body.removeChild(ta);
+    return !!ok;
+  } catch (e){ return false; }
+}
+
 async function beginLogin(){
   stopWait();
   L.stage = 2; L.err = ""; L.errMsg = ""; L.warn = ""; L.held = null; L.result = null; L.openError = "";
@@ -3167,8 +3182,8 @@ function waitHtml(){
     '<div class="wt"><b>' + title + '</b>' +
     '<p>授权链接 ' + Math.round(L.total / 60) + ' 分钟后失效，只能用一次' +
     (L.openError ? '。' + esc(L.openError) : '') + '</p>' +
-    '<div class="acts"><button class="btn pri" type="button" id="btnOpen"' + dis + '>在浏览器里打开授权页' + svg("external") + '</button>' +
-    '<button class="btn" type="button" id="btnCopyLink"' + dis + '>复制授权链接</button></div>' +
+    '<div class="acts"><button class="btn pri" type="button" id="btnOpen" data-login-act="open"' + dis + '>在浏览器里打开授权页' + svg("external") + '</button>' +
+    '<button class="btn" type="button" id="btnCopyLink" data-login-act="copy"' + dis + '>复制授权链接</button></div>' +
     '<p class="manual"><button class="linkbtn" type="button" id="btnManual"' + dis + '>已经登录完，这里没变化？手动检查一次</button></p>' +
     (L.warn ? '<p class="hintp manual">刚才有一次没连上授权服务（' + esc(L.warn) + '），还在等。</p>' : '') + '</div>';
 }
@@ -6416,6 +6431,24 @@ async function actOn(t){
     return;
   }
   // 登录弹窗里的修复按钮：retry 重新生成链接 / back 回第 1 步换版本 / overwrite 覆盖已有账号
+  // 重新登录向导的两个动作按钮（此前只有 id、没有绑定，点了没反应）。
+  if (t.hasAttribute("data-login-act")){
+    var act = t.getAttribute("data-login-act");
+    if (!L.url){ announce("授权链接还没生成好，稍等一下"); return; }
+    if (act === "open"){
+      var w = window.open(L.url, "_blank", "noopener");
+      if (!w){ L.openError = "浏览器拦截了弹窗，请改用「复制授权链接」"; L.opened = false; drawDialog(); announce(L.openError); }
+      else { L.opened = true; L.openError = ""; drawDialog(); }
+      return;
+    }
+    if (act === "copy"){
+      var done = function(ok){ announce(ok ? "授权链接已复制，粘贴到浏览器打开" : "复制失败，请手动选中链接复制"); };
+      if (navigator.clipboard && navigator.clipboard.writeText){
+        navigator.clipboard.writeText(L.url).then(function(){ done(true); }, function(){ done(copyFallback(L.url)); });
+      } else { done(copyFallback(L.url)); }
+      return;
+    }
+  }
   if (t.hasAttribute("data-fix")){
     var fx = t.getAttribute("data-fix");
     if (fx === "retry"){ L.busy = false; beginLogin(); return; }
@@ -6632,7 +6665,7 @@ document.addEventListener("click", function(ev){
     var mm = document.getElementById("menu");
     if (mm && !mm.hidden && ev.target && ev.target.closest && !ev.target.closest("#menu") && !ev.target.closest("[data-menu]")) closeMenu(false);
     var e = ev.target;
-    var t = (e && e.closest) ? e.closest("[data-goto],[data-srctab],[data-filter],[data-pclient],[data-prealm],[data-action],[data-copy],[data-range],[data-mi],[data-menu],[data-add],[data-close],[data-uid],[data-credits],[data-recover],[data-relogin]") : null;
+    var t = (e && e.closest) ? e.closest("[data-goto],[data-srctab],[data-filter],[data-pclient],[data-prealm],[data-action],[data-copy],[data-range],[data-mi],[data-menu],[data-add],[data-close],[data-uid],[data-login-act],[data-credits],[data-recover],[data-relogin]") : null;
     if (t) actOn(t);
   });
   $("#view").addEventListener("input", function(ev){
