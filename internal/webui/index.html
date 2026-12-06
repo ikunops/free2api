@@ -3756,7 +3756,23 @@ function codexCard(){
 
   // 选模型
   var ms = c.suggested_models || [];
-  var curModel = S.codexModel || (ms.length ? ms[0] : "");
+  // 草稿优先，其次上次点预览时记下的值，最后才是清单第一项。
+  // 漏了草稿这一层会怎样（实测）：用户把下拉框改成一个模型，再去保存发布清单——
+  // saveModels → refreshAll → render 会重画这一行，而这里只读 S.codexModel（点预览时才
+  // 赋值），于是选择被顶回 ms[0]。下次点「预览改动」请求里带的就是 ms[0]；如果它恰好
+  // 等于 config.toml 里的当前模型，后端回 changed=false，卡片显示「无需写入」、不出预览，
+  // 看起来像「预览打不开」。Base URL 那行一直是对的（下面读了 S.codexDraft.base_url），
+  // 只有模型这行漏了同一层。
+  var draftModel = S.codexDraft && S.codexDraft.model;
+  // 草稿里的模型可能已经不在清单里了（用户刚取消勾选、或清单整体变了）。下拉框没有这个
+  // option 时不会标 selected，浏览器回落到第一项，而草稿仍留着那个不存在的值——点预览就
+  // 发出一个不在清单里的模型。所以这里先校验：不在就退回 ms[0]，并把草稿同步改正，
+  // 让「界面上看到的」和「请求里带的」始终是同一个值。
+  if (ms.length && draftModel && ms.indexOf(draftModel) < 0){
+    draftModel = "";
+    if (S.codexDraft) S.codexDraft.model = "";
+  }
+  var curModel = draftModel || S.codexModel || (ms.length ? ms[0] : "");
   body += '<div class="sep"></div><div class="grid2">' +
     '<div class="field"><label class="f">写为默认模型</label>' +
     (ms.length
