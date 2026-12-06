@@ -23,8 +23,10 @@ func TestZCodeStartDressBodyProtocol(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(sid, "-") {
-		t.Fatalf("session id not UUID-shaped: %q", sid)
+	// 官方客户端的 x-session-id / metadata.session_id 形状是 "session_" + 32 hex
+	// （2026-12-06 抓包实测，跨轮复用同一个值）。原先这里是裸 UUID。
+	if !strings.HasPrefix(sid, "session_") || len(sid) != len("session_")+32 {
+		t.Fatalf("session id shape: %q (want session_ + 32 hex)", sid)
 	}
 	var got map[string]any
 	if err := json.Unmarshal(out, &got); err != nil {
@@ -133,11 +135,23 @@ func TestZCodeStartOnlyFlashAndClassify(t *testing.T) {
 	a := &auth.Auth{}
 	a.SetProducer(ProducerZCode)
 	a.SetZCodeJWT("jwt")
-	if !c.zcodeStartOn(a, []byte(`{"model":"glm-5.3-flash"}`)) {
-		t.Fatal("flash should route to Start Plan")
+	// Start Plan 的放行范围：所有 glm-* 模型（原先只有 GLM-5.3-Flash）。
+	// 2026-12-06 实测 GLM-5.4 走同一条 zcode.z.ai Anthropic 端点，只要带官方三块
+	// system + 账号的 zcode_jwt 就能 200；UA 版本不再是瓶颈（4.0.0 / 3.16.3 都能过）。
+	for _, m := range []string{"glm-5.3-flash", "glm-5.4", "GLM-5.4", "glm-5.2"} {
+		if !c.zcodeStartOn(a, []byte(`{"model":"`+m+`"}`)) {
+			t.Errorf("%s should route to Start Plan（glm-* 全部走这条通道）", m)
+		}
 	}
-	if c.zcodeStartOn(a, []byte(`{"model":"glm-5.2"}`)) {
-		t.Fatal("non-flash must stay on static channel")
+	// 非 glm 模型必须留在静态通道——那条走 open.bigmodel.cn 的开放平台。
+	if c.zcodeStartOn(a, []byte(`{"model":"claude-sonnet-4"}`)) {
+		t.Error("non-glm must stay on static channel")
+	}
+	// 没有 zcode_jwt 的账号即便模型是 glm 也不能走 Start Plan（缺凭证）。
+	noJWT := &auth.Auth{}
+	noJWT.SetProducer(ProducerZCode)
+	if c.zcodeStartOn(noJWT, []byte(`{"model":"glm-5.4"}`)) {
+		t.Error("account without zcode_jwt must not use Start Plan")
 	}
 	cases := []struct {
 		status int

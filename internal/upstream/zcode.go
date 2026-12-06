@@ -117,7 +117,12 @@ func classifyZCode(status int, body string) ErrKind {
 	if hasBusinessCode(body, "1113") ||
 		strings.Contains(body, "余额不足") ||
 		strings.Contains(lower, "insufficient balance") ||
-		strings.Contains(lower, "insufficient quota") {
+		strings.Contains(lower, "insufficient quota") ||
+		// Coding Plan（Start Plan）的额度耗尽码：1005 + "Insufficient Start Plan balance"。
+		// 它同样是「这个号没额度了，换号」，不能当普通 4xx 透传——实测原样透传会让
+		// 客户端拿到一坨非 SSE 的 JSON，Aggregate 解析失败 → 502 upstream_parse。
+		hasBusinessCode(body, "1005") ||
+		strings.Contains(lower, "insufficient start plan balance") {
 		return ErrHardCredit
 	}
 	return Classify(status, body)
