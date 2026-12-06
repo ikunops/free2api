@@ -9,6 +9,9 @@
 :root{
   --bg:#fff; --panel:#fff; --panel2:#fdfdfc; --side:#fbfbfa;
   --line:#ececea; --line2:#f2f2f0; --line3:#d8d8d4; --sel:#ececea;
+  /* --ctl：控件边框色（按钮 / 输入框 / 卡片）。原型浅色是 #8a8a86，比 --fg3 稍深一点。
+     之前这里漏定义，浅色下所有控件边框都掉到兜底值，颜色偏浅。 */
+  --ctl:#8a8a86;
   --fg:#1a1a18; --fg2:#5c5c58; --fg3:#8a8a86; --fg4:#a3a3a0;
   --acc:#10b981; --acc-bg:#e9f7f1; --acc-fg:#0f7a5a;
   --dark:#1a1a18; --dark-hover:#2c2c29; --on-dark:#fff;
@@ -27,11 +30,12 @@
 html[data-theme="dark"]{
   --bg:#151519; --panel:#1e1e24; --panel2:#202027; --side:#1a1a20;
   --line:#2e2e36; --line2:#26262d; --line3:#3d3d47; --sel:#2e2e37;
-  --fg:#ececec; --fg2:#b6b6b2; --fg3:#90908c; --fg4:#6f6f6b;
+  --fg:#ececec; --fg2:#b6b6b2; --fg3:#9d9d98; --fg4:#6f6f6b;
+  --ctl:#85857f;   /* 控件边框：深色下比浅色稍暗一档（原型同值） */
   --acc:#34d399; --acc-bg:rgba(16,185,129,.16); --acc-fg:#4ade9d;
   --dark:#ececec; --dark-hover:#fff; --on-dark:#16161a;
-  --danger:#f2555a; --danger-fg:#ff8f93;
-  --warn:#e0b050; --warn-bg:rgba(183,121,31,.18); --warn-line:rgba(224,176,80,.38);
+  --danger:#f2555a; --danger-fg:#ff9094;
+  --warn:#e0b050; --warn-fg:#e5b95c; --warn-bg:rgba(183,121,31,.18); --warn-line:rgba(224,176,80,.38);
   --err-bg:rgba(229,72,77,.16); --err-line:rgba(229,72,77,.40);
   --hover:#26262d; --hover2:#2a2a31; --soft:#26262d; --soft2:#22222a;
   --dotoff:#4a4a52; --bg2:#22222a; --focus:#34d399;
@@ -41,10 +45,11 @@ html[data-theme="dark"]{
   color-scheme:dark;
 }
 *{box-sizing:border-box}
+[hidden]{display:none!important}
 svg{width:16px;height:16px;flex:0 0 auto}
 html,body{height:100%}
 body{margin:0;background:var(--bg);color:var(--fg);
-  font:14px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",system-ui,sans-serif;
+  font:14px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei","PingFang SC",system-ui,sans-serif;
   -webkit-font-smoothing:antialiased}
 button,input,select,textarea{font-family:inherit}
 a{color:inherit}
@@ -319,7 +324,6 @@ button:hover:not(:disabled):not(.chip){border-color:var(--acc);background:var(--
 button:disabled{opacity:.5;cursor:not-allowed}
 button:active:not(:disabled):not(.chip){transform:translateY(1px);box-shadow:none}
 button:focus-visible{outline:2px solid var(--focus);outline-offset:2px}
-button:disabled{opacity:.45;cursor:not-allowed}
 button.pri{background:var(--dark);border-color:var(--dark);color:var(--on-dark);font-weight:500;
   box-shadow:0 1px 2px rgba(16,16,16,.14)}
 button.pri:hover:not(:disabled){background:var(--dark-hover);border-color:var(--dark-hover)}
@@ -374,11 +378,23 @@ button.gh.warn-gh:hover:not(:disabled){border-color:var(--danger);background:var
 
 input,select,textarea{border:1px solid var(--line);border-radius:var(--r3);
   padding:7px 10px;font-size:13px;color:var(--fg);background:var(--panel);width:100%}
+/* 原型的表单控件配色（input.field / select.field）：边框用 --ctl 而不是 --line。
+   --line 在浅色下是 #ececea，白底白框几乎看不见，浏览器 appearance:auto 画的原生内嵌线
+   反而成了唯一的「边框」，视觉上就变成两个框。补上这一条让边框真正可见。 */
+input.field,select.field{height:34px;padding:4px 10px;border:1px solid var(--ctl);background:var(--panel);color:var(--fg);font-size:13px}
+input.field::placeholder{color:var(--fg3)}
 /* select 与 input 在部分内核下高度差 2px（select 走 UA 默认高度），同一行两个
    控件底边就会错开。固定高度 + 行高，让两者在任意浏览器下都同高。 */
 input:not([type=checkbox]):not([type=radio]),select{height:35px;line-height:1.35}
+/* .field 的高度/行高必须压过上面那条（特异性 0,2,1）：用同等特异性并放在后面。
+   原型 input.field 没设 line-height，所以这里显式归 normal，让文字垂直居中靠 height+padding 决定。 */
+input.field:not([type=checkbox]):not([type=radio]),select.field{height:34px;line-height:normal}
+/* 聚焦态只有一种视觉：绿色边框 + 3px 光圈（box-shadow）。
+   之前下面还有一条 :focus-visible 再画 outline，鼠标点击聚焦时两条同时命中
+   → 光圈外面又套一圈描边，看起来输入框变成「两个框」。原型只有全局 :focus-visible 一条，
+   输入框聚焦就是边框变色 + 光圈，不再额外画 outline。 */
 input:focus,select:focus,textarea:focus{outline:none;border-color:var(--acc);box-shadow:0 0 0 3px var(--acc-bg)}
-input:focus-visible,select:focus-visible,textarea:focus-visible{outline:2px solid var(--focus);outline-offset:1px}
+input:focus-visible,select:focus-visible,textarea:focus-visible{outline:none}
 textarea{min-height:104px;resize:vertical;font-family:Consolas,"Cascadia Mono",monospace;
   font-size:12px;line-height:1.65}
 label.f{display:block;font-size:12.5px;color:var(--fg2);margin-bottom:5px}
@@ -442,8 +458,15 @@ label.f{display:block;font-size:12.5px;color:var(--fg2);margin-bottom:5px}
 .tablewrap table.ztable td.zw{white-space:normal;word-break:break-all}
 /* ptable：账号池这种列多的表用固定布局，列宽预算写死，
    不让「原因」这种长文本列在宽屏上吞掉一半宽度（正文本身有 2 行 clamp + tooltip）。 */
-table.ptable{table-layout:fixed;min-width:1100px}
+table.ptable{table-layout:fixed;width:100%}
 table.ptable th,table.ptable td{overflow:hidden;text-overflow:ellipsis}
+table.ptable td:last-child{overflow:visible;text-overflow:clip;white-space:normal}
+table.ptable td:last-child .withico{margin-right:4px;margin-bottom:2px}
+.tablewrap{scrollbar-width:thin;scrollbar-color:rgba(255,255,255,.16) transparent}
+.tablewrap::-webkit-scrollbar{height:8px}
+.tablewrap::-webkit-scrollbar-track{background:transparent}
+.tablewrap::-webkit-scrollbar-thumb{background:rgba(255,255,255,.14);border-radius:4px}
+.tablewrap::-webkit-scrollbar-thumb:hover{background:rgba(255,255,255,.3)}
 /* tfit：概览里几行的小汇总表，按内容收紧，不再被 1fr 摊开成空列。 */
 table.tfit{width:auto;min-width:0}
 table.tfit th,table.tfit td{white-space:nowrap}
@@ -456,7 +479,7 @@ th,td{text-align:left;padding:10px;border-bottom:1px solid var(--line2);
 th{font-size:11.5px;color:var(--fg3);font-weight:500;padding-top:4px;padding-bottom:8px;white-space:nowrap}
 tr:last-child td{border-bottom:none}
 tr.dim td{opacity:.55}
-td.num{font-variant-numeric:tabular-nums}
+td.num,th.num{text-align:right;font-variant-numeric:tabular-nums}
 /* 可排序表头：默认不抢眼，悬停/当前排序列才上强调色 */
 /* 可排序表：table-layout:fixed 让列宽只由 <col>/首行 th 的 width 决定，
    与内容无关。配合 .sorth{position:relative} 绝对定位箭头，切换排序时
@@ -525,8 +548,8 @@ th.sorth.on .sar{opacity:1}
 .copy{cursor:pointer;display:inline-flex;align-items:center;gap:5px}
 .copy svg{width:13px;height:13px;opacity:.5}
 .copy:hover{color:var(--acc)}
-ol.steps{margin:0;padding-left:20px;font-size:13px;color:var(--fg2);line-height:2}
-ol.steps code{background:var(--soft);padding:1px 5px;border-radius:4px;font-size:12px}
+ol.hsteps{margin:0;padding-left:20px;font-size:13px;color:var(--fg2);line-height:2}
+ol.hsteps code{background:var(--soft);padding:1px 5px;border-radius:4px;font-size:12px}
 
 #toast{position:fixed;right:24px;bottom:22px;z-index:40;display:flex;flex-direction:column;
   gap:9px;align-items:flex-end}
@@ -690,6 +713,208 @@ ol.steps code{background:var(--soft);padding:1px 5px;border-radius:4px;font-size
 .gwtext .t{font-size:14px;font-weight:600}
 .gwtext .d{font-size:12px;color:var(--fg3);margin-top:2px;line-height:1.6}
 .gwbtn{min-width:118px;justify-content:center;display:inline-flex;align-items:center;gap:6px}
+
+/* 账号操作行内菜单（openMenu/placeMenu 用 position:fixed + left/top 定位） */
+#menu{position:fixed;z-index:900;min-width:212px;max-width:290px;padding:5px;
+  background:var(--panel);border:1px solid var(--line2);border-radius:10px;
+  box-shadow:0 12px 32px rgba(0,0,0,.34),0 2px 6px rgba(0,0,0,.2)}
+#menu[hidden]{display:none}
+#menu ul{margin:0;padding:0;list-style:none}
+#menu button{display:flex;align-items:center;gap:9px;width:100%;padding:7px 9px;border:0;border-radius:7px;
+  background:none;color:var(--fg);font:inherit;font-size:12.5px;text-align:left;cursor:pointer}
+#menu button:hover,#menu button:focus-visible{background:var(--hover2);outline:none}
+#menu button svg{width:15px;height:15px;flex:none;color:var(--fg3)}
+#menu button.danger{color:var(--danger-fg,#ff6b6b)}
+#menu button.danger svg{color:currentColor}
+#menu button span{min-width:0;display:flex;flex-direction:column;line-height:1.35}
+#menu button span>small{display:block;font-size:11px;color:var(--fg3);margin-top:2px;white-space:normal}
+#menu button>span:first-of-type{font-size:12.5px}
+#menu hr{border:0;border-top:1px solid var(--line2);margin:4px 6px}
+
+/* 账号格里的辅助行：来源标签 + 域 + UID，压成小字，不占独立列 */
+.ptable .acct-sub{display:flex;align-items:center;gap:5px;flex-wrap:wrap;margin-top:3px}
+.ptable .acct-sub .tag{font-size:10.5px;padding:1px 6px}
+.ptable .acct-uid{margin:1px 0 0;font-size:10.5px;word-break:break-all}
+
+/* 账号行（原型版）：昵称/备注/UID、积分按钮、状态副文本、图标按钮 */
+.acct{min-width:0}
+.acct .nick{display:flex;align-items:center;gap:6px;min-width:0}
+.acct b{min-width:0;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.uidline{display:flex;align-items:center;gap:6px;min-width:0;margin-top:3px}
+.uidline .mono{font-size:10.5px;color:var(--fg3);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+.uidline .tag{flex:none}
+.tags .pill+.pill{margin-left:4px}
+.pill{display:inline-flex;align-items:center;min-height:22px;padding:0 9px;border-radius:999px;border:1px solid var(--line);color:var(--fg2);font-size:12px;line-height:1.4;white-space:nowrap;vertical-align:middle}
+.pill+.pill{margin-left:4px}
+.pill.ok{color:var(--ok-fg);border-color:var(--ok-bg);background:var(--ok-bg)}
+.pill.warn{color:var(--warn-fg);border-color:var(--warn-line);background:var(--warn-bg)}
+.pill.err{color:var(--danger-fg);border-color:var(--err-line);background:var(--err-bg)}
+.pill.mut{color:var(--fg3)}
+.cls .pill{margin-left:0}
+.pkt .pname .pill{vertical-align:1px;margin-left:4px}
+.qtab .pill{color:var(--fg2);border-color:var(--ctl);background:var(--soft)}
+/* .uidline 统一用上面 #728 那版（flex + .mono + .tag）：账号池行里是
+   <div class="uidline"><span class="mono">uid</span>来源标签</div>，需要横排。
+   上游老版（display:block + word-break）已被覆盖，删掉避免两条规则打架。 */
+.sub2{display:block;margin-top:2px;font-size:12px;line-height:1.5;color:var(--fg3);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.sub2.warn{color:var(--warn-fg);font-weight:500}
+.sub2.err{color:var(--danger-fg);font-weight:500}
+.sub2.wrap2{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;white-space:normal;overflow-wrap:anywhere}
+.rlist .sub2{margin-top:1px}
+.cbtn:hover .sub2{color:var(--fg2)}
+.tags{display:flex;flex-wrap:wrap;gap:4px 0}
+.cbtn{display:block;width:100%;max-width:100%;min-width:0;overflow:hidden;padding:2px 0;border:0;border-radius:6px;background:none;text-align:right;cursor:pointer}
+.cbtn .sub2{max-width:100%;overflow:hidden;text-overflow:ellipsis}
+.cbtn:hover .numv{color:var(--acc-fg)}
+.numv{font-weight:600;font-variant-numeric:tabular-nums}
+.btn,.icbtn{display:inline-flex;align-items:center;justify-content:center;gap:6px;min-height:34px;padding:6px 14px;border:1px solid var(--ctl);border-radius:var(--r3);background:var(--panel);color:var(--fg);font-size:13px;font-weight:500;letter-spacing:.02em;line-height:1.4;cursor:pointer;white-space:nowrap;box-shadow:var(--sh);transition:background-color var(--dur) var(--ease),border-color var(--dur) var(--ease)}
+.btn:hover,.icbtn:hover{border-color:var(--acc)}
+.btn:active,.icbtn:active{transform:translateY(1px);box-shadow:none}
+.btn[disabled],.icbtn[disabled]{opacity:.5;cursor:not-allowed;transform:none}
+.btn.tiny svg.i,.icbtn svg.i{width:14px;height:14px}
+.icbtn{min-width:34px;padding:0 8px;color:var(--fg2)}
+.icbtn.ghost{min-width:32px;width:32px;height:32px;min-height:32px;border-color:transparent;background:transparent;box-shadow:none;color:var(--fg3)}
+.icbtn.ghost:hover{border-color:var(--line3);background:var(--hover);color:var(--fg)}
+.acts .btn+.icbtn,.acts .icbtn+.btn{margin-left:6px}
+/* 这两条属于 prefers-reduced-motion:reduce 降级，不能再放全局（见文件末尾的 @media 块）。 */
+.mcell{min-width:0}
+.bad{color:var(--danger-fg)}
+.card-h .acts{display:flex;gap:8px;flex-wrap:wrap;flex:0 0 auto}
+.acts{white-space:nowrap;text-align:right}
+.acts .btn.go{margin-right:6px}
+.statebox .acts{display:flex;justify-content:center;gap:8px;flex-wrap:wrap}
+.wt .acts{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+.errbox .acts{display:flex;gap:8px;flex-wrap:wrap}
+.warnbox .acts{display:flex;gap:8px;flex-wrap:wrap}
+
+/* 原型变量别名：原型用的命名（ok-fg/warn-fg/...）映射到本页已有的 token */
+/* 上游主题变量。注意：这里**不能**再定义 --warn-bg / --warn-line / --danger-fg / --err-bg /
+   --err-line —— 那五个在上面第一个 :root 里已有原型口径的值，在这里重复定义会覆盖掉主色
+   （实测 --danger-fg 从 #c0392b 被盖成 #b3261e，警示/错误块的底色和边框全偏）。 */
+:root{
+  --ok-fg: var(--acc);
+  --ok-bg: var(--acc-bg);
+  --warn-fg: #86550f;
+  --mono: Consolas,"Cascadia Mono",ui-monospace,monospace;
+  --dur: 150ms;
+  --ease: cubic-bezier(.2,0,0,1);
+  /* --ctl 不在这里定义：浅色值由文件顶部第一个 :root 提供（#8a8a86），
+     深色值由 html[data-theme="dark"] 提供（#85857f）。这里再写一遍会把浅色盖掉。 */
+  --acc-soft: var(--acc-bg);
+  --dim: var(--fg4);
+}
+/* 上游这套深色变量曾和上面的 html[data-theme="dark"] 重复定义、且值不同
+   （--ok-fg / --warn-fg / --danger-fg / --ctl 都被盖成另一套，导致按钮边框偏淡、
+   成功/警示色不对）。现在只留上游有、原型没有的扩展变量，颜色一律交给上面那一块。 */
+[data-theme="dark"]{
+  --acc-soft: var(--acc-bg);
+  --dim: var(--fg4);
+}
+
+/* 弹窗样式（移植自原型）：之前只搬了 dialog 的 HTML，没搬 CSS，所以是裸的 */
+.dlg-h{position:relative;padding:20px 56px 0 24px}
+.dlg-h .eyebrow{font-size:12px;color:var(--fg3);letter-spacing:.02em;margin:0 0 2px}
+.dlg-h h2{font-size:18px;font-weight:600;margin:0;line-height:1.35;letter-spacing:-.2px}
+.dlg-h p{font-size:13px;color:var(--fg3);margin:4px 0 0}
+.dlg-x{position:absolute;top:12px;right:12px}
+.dlg-b{padding:16px 24px}
+.dlg-b .errbox+.errbox,.dlg-b .warnbox+.warnbox{margin-top:8px}
+.dlg-f{display:flex;justify-content:flex-end;gap:8px;padding:12px 24px 20px;border-top:1px solid var(--line2)}
+dialog.narrow{width:min(440px,calc(100vw - 32px))}
+dialog.wide{width:min(720px,calc(100vw - 32px))}
+.bodyp{margin:0;font-size:13px;line-height:1.7}
+.fgrp.first{margin-top:0}
+.fgrp label,.rcards legend{display:block;padding:0;font-size:12px;color:var(--fg3);letter-spacing:.02em;margin-bottom:6px}
+.rcards{display:grid;gap:8px;margin:0;padding:0;border:0;min-width:0}
+.rcard{position:relative;display:flex;gap:12px;align-items:flex-start;padding:12px 16px;border:1px solid var(--ctl);border-radius:var(--r2);cursor:pointer;transition:border-color var(--dur) var(--ease),background-color var(--dur) var(--ease)}
+.rcard:hover{border-color:var(--fg3)}
+.rcard input{position:absolute;width:1px;height:1px;opacity:0}
+.rcard:has(input:checked){border-color:var(--fg);background:var(--soft2)}
+.rcard:has(input:focus-visible){outline:2px solid var(--focus);outline-offset:2px}
+.rcard b{display:block;font-weight:600}
+.rcard span{display:block;font-size:12px;color:var(--fg3)}
+.rcard .rd{width:16px;height:16px;flex:0 0 16px;margin-top:3px;border:1.5px solid var(--fg3);border-radius:50%}
+.rcard:has(input:checked) .rd{border:5px solid var(--fg)}
+.hintp{margin:8px 0 0;font-size:12px;line-height:1.6;color:var(--fg3)}
+.fgrp{margin-top:16px}
+.who{display:flex;align-items:center;gap:12px;padding:12px 16px;border:1px solid var(--line2);border-radius:var(--r2);background:var(--soft2)}
+.who b{display:block;font-weight:600}
+.who span{display:block;font-size:12px;color:var(--fg3)}
+.wait{display:flex;gap:20px;align-items:center;padding:16px;border:1px solid var(--line2);border-radius:var(--r2);background:var(--soft2)}
+.sr{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap;border:0}
+.btn.pri{background:var(--dark);border-color:var(--dark);color:var(--on-dark)}
+.btn.pri:hover{background:var(--dark-hover);border-color:var(--dark-hover)}
+
+/* dialog 基础样式：生产页原来只有 .narrow/.wide 的宽度，没有背景/圆角/阴影/backdrop，
+   所以弹窗是「裸」的。下面按原型补齐。 */
+dialog{width:min(560px,calc(100vw - 32px));max-height:calc(100vh - 32px);padding:0;
+  border:1px solid var(--line);border-radius:12px;background:var(--panel);color:var(--fg);
+  box-shadow:0 18px 48px rgba(0,0,0,.28),0 2px 8px rgba(0,0,0,.14);overflow:auto}
+dialog::backdrop{background:rgba(16,16,16,.46)}
+dialog[open]{animation:dlgIn 150ms cubic-bezier(.2,0,0,1)}
+@keyframes dlgIn{from{opacity:0;transform:translateY(-4px) scale(.995)}to{opacity:1;transform:none}}
+/* 减少动效偏好：弹窗/大对勾不播动画，按钮不位移、不过渡（原型同样在这个 @media 内） */
+@media (prefers-reduced-motion:reduce){
+  dialog[open],.bigcheck{animation:none}
+  .btn,.icbtn:active{transform:none}
+  .btn,.btn.tiny,.icbtn,.rcard,.chip{transition:none}
+}
+
+/* 原型没有、但 HTML 里用到的两个类 */
+.dangerb{color:var(--danger-fg,#b3261e);border-color:var(--err-line,rgba(179,38,30,.35))}
+.dangerb:hover{background:var(--err-bg,rgba(179,38,30,.08))}
+
+/* 页头：标题区在左、操作按钮在右，一行 flex，不会互相压住 */
+.page-head{display:flex;align-items:flex-start;justify-content:space-between;gap:16px;margin:0 0 14px}
+.page-head>div{min-width:0}
+.page-head .pri{flex:none;margin-top:2px}
+
+/* 登录弹窗内层样式（步骤条 / 进度环 / 等待面板）：上一轮只搬了外层容器，内层全缺 */
+.steps{list-style:none;margin:0 0 20px;padding:0}
+.steps li{position:relative;display:flex;gap:12px;padding-bottom:16px;font-size:13px;color:var(--fg3)}
+.steps li:last-child{padding-bottom:0}
+.steps li::before{content:"";position:absolute;left:11px;top:26px;bottom:0;width:2px;background:var(--line2)}
+.steps li:last-child::before{display:none}
+.steps li.done::before{background:var(--line3)}
+.steps li.done .sdot{background:var(--fg);border-color:var(--fg);color:var(--on-dark)}
+.steps li.cur .sdot{border:2px solid var(--fg);color:var(--fg);font-weight:600}
+.steps li.done,.steps li.cur{color:var(--fg)}
+.steps b{display:block;font-weight:600;line-height:24px}
+.steps small{display:block;font-size:12px;line-height:1.5;color:var(--fg3)}
+.sdot{width:24px;height:24px;flex:0 0 24px;border-radius:50%;border:1px solid var(--fg3);background:var(--panel);display:flex;align-items:center;justify-content:center;color:var(--fg3);font-size:12px}
+.sdot svg.i{width:12px;height:12px;stroke-width:2.4}
+.ring{width:64px;height:64px;flex:0 0 64px}
+.ring circle{fill:none;stroke-width:4}
+.ring .tr{stroke:var(--line3)}
+.ring .pr{stroke:var(--fg);stroke-linecap:round;transform:rotate(-90deg);transform-origin:50% 50%}
+.ring text{font-size:15px;font-weight:600;fill:var(--fg);font-variant-numeric:tabular-nums}
+.wt{flex:1;min-width:0}
+.wt b{display:block;font-weight:600}
+.wt p{margin:2px 0 8px;font-size:12px;color:var(--fg3)}
+.wt .manual{margin:8px 0 0;font-size:12px}
+.linkbtn{padding:0;border:0;background:none;color:var(--acc-fg);font-size:12px;cursor:pointer;border-bottom:1px dashed currentColor;line-height:1.6}
+.linkbtn:hover{color:var(--fg)}
+.donebox{display:flex;gap:16px;align-items:flex-start;padding:16px;border:1px solid var(--line2);border-radius:var(--r2);background:var(--soft2)}
+.donebox h3{font-size:15px;font-weight:600;margin:1px 0 6px}
+.donebox dl{margin:0;display:grid;grid-template-columns:max-content minmax(0,1fr);gap:4px 12px;font-size:13px}
+.donebox dt{color:var(--fg3)}
+.donebox dd{margin:0}
+.bigcheck{width:40px;height:40px;flex:0 0 40px;border-radius:50%;background:var(--ok-fg);color:var(--panel);display:flex;align-items:center;justify-content:center;animation:dlgIn 200ms var(--ease)}
+.bigcheck svg.i{width:22px;height:22px;stroke-width:2}
+.rlist li{display:flex;align-items:center;justify-content:space-between;gap:12px}
+.rlist li>span:first-child{min-width:0}
+.rlist b{display:block;font-weight:600}
+.errbox h3{display:flex;align-items:center;gap:6px;margin:0;font-size:13px;font-weight:600;color:var(--danger-fg)}
+.errbox p{margin:4px 0 12px;font-size:13px;color:var(--fg2)}
+.errbox h3 svg.i,.warnbox h3 svg.i{width:16px;height:16px}
+.warnbox h3{display:flex;align-items:center;gap:6px;margin:0;font-size:13px;font-weight:600;color:var(--warn-fg)}
+.warnbox p{margin:4px 0 12px;font-size:13px;color:var(--fg2)}
+
+/* 窄屏（<=720px）：登录等待面板竖排，进度环居中（原型在 @media 里，我最初漏搬） */
+@media (max-width:720px){
+  .wait{flex-direction:column;align-items:stretch}
+  .ring{align-self:center}
+}
 </style>
 </head>
 <body>
@@ -716,7 +941,7 @@ ol.steps code{background:var(--soft);padding:1px 5px;border-radius:4px;font-size
       <div class="sub" style="margin:6px 0 10px">
         只在网关配了 <span class="mono">api_key</span> 时才需要填。默认不配：本机直连免密钥。
       </div>
-      <input id="keyInput" type="password" placeholder="留空 = 不使用密钥">
+      <input class="field" id="keyInput" type="password" placeholder="留空 = 不使用密钥">
       <div class="row" style="margin-top:10px">
         <button class="pri tiny" id="btnKeySave">保存并刷新</button>
         <button class="tiny" id="btnKeyClose">关闭</button>
@@ -771,11 +996,19 @@ const ICON = {
      纯文本标签在形状上彻底分开，用户不会再把它误读成账号当前状态。 */
   mouse: "M4 8a8 8 0 0116 0v5a8 8 0 01-16 0zM12 3v7",
   power: "M12 3v9M6.3 6.5a8 8 0 1011.4 0",
-  ban: "M12 21a9 9 0 100-18 9 9 0 000 18zM5.6 5.6l12.8 12.8"
+  ban: "M12 21a9 9 0 100-18 9 9 0 000 18zM5.6 5.6l12.8 12.8",
+  pencil: "M4 20h4L19 9l-4-4L4 16zM13.5 6.5l4 4",
+  signin: "M4 8h16v12H4zM4 12h16M12 8v12M8.5 8c-1.5 0-2.5-1-2.5-2s1-2 2.5-2 3 2 3.5 4c.5-2 2-4 3.5-4s2.5 1 2.5 2-1 2-2.5 2",
+  plus: "M12 5v14M5 12h14",
+  external: "M14 4h6v6M20 4l-9 9M19 14v5a1 1 0 01-1 1H5a1 1 0 01-1-1V6a1 1 0 011-1h5"
 };
 function svg(k, cls){
-  return '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" ' +
-    'stroke-linecap="round" stroke-linejoin="round"' + (cls ? ' class="' + cls + '"' : '') +
+  // 原型是 `<svg class="i" ...>`：class="i" 是图标样式（尺寸、描边粗细）的挂载点，
+  // `.sdot svg.i` / `.btn.tiny svg.i` / `.bigcheck svg.i` 等规则全靠它命中。
+  // 之前这里做成可选参数，绝大多数调用没传 → 图标拿不到 class，规则全不生效。
+  var c = cls ? ("i " + cls) : "i";
+  return '<svg class="' + c + '" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" ' +
+    'stroke-linecap="round" stroke-linejoin="round"' +
     '><path d="' + ICON[k] + '"/></svg>';
 }
 function applyTheme(){
@@ -991,14 +1224,9 @@ function go(tab, opt){
   // 区间是「每页各自的选择」：切到没切过的那页就用它的默认值（概览=今天、
   // 统计=7 天）。S.statsRange 是全局生效值（数据只拉一份），所以切页时要重设，
   // 不然概览会拿 7 天的数据却写着「今天 Tokens」。
-  if (tab === "overview" || tab === "stats"){
-    var want = statsRangeFor(tab);
-    if (want !== S.statsRange){
-      S.statsRange = want;
-      S.stats = null;          // 别拿旧区间的数字冒充新口径
-      resetStatsStream();      // SSE 的 range 建连时定死，必须重连
-      loadStats().then(function(){ if (S.tab === tab) render(); });
-    }
+  // 区间是全局的：切页不改它。若切到 stats/overview 而当前没有数据，补拉一次。
+  if ((tab === "overview" || tab === "stats") && !S.stats){
+    loadStats().then(function(){ if (S.tab === tab) render(); });
   }
   if (tab === "pool" && !S.credits) loadCredits(false);
   // 切到统计页时先画骨架、数据回来再重画：少了这个 then，用户会一直停在「读取中」
@@ -1583,7 +1811,7 @@ function viewOverview(){
     "在客户端里拉一次模型列表，确认模型名带着你设的前缀"
   ];
   html += '<div class="ovflow">' +
-    card("下一步", "", '<ol class="steps">' + steps.map(function(s){ return '<li>' + s + '</li>'; }).join("") + '</ol>') +
+    card("下一步", "", '<ol class="hsteps">' + steps.map(function(s){ return '<li>' + s + '</li>'; }).join("") + '</ol>') +
     card("接入信息", "",
       kv([
         ["Base URL", copySpan(base + "/v1"), true],
@@ -1773,14 +2001,14 @@ function panelFile(d){
       '<div class="field"><label class="f">这批账号的归属来源</label><select id="impMethod">' + opts + '</select>' +
         '<div class="hint">这份 JSON 来自哪种工具就选哪种，台账里才分得清。</div></div>' +
       '<div class="field"><label class="f">备注（可选，便于事后对账）</label>' +
-        '<input id="impDetail" placeholder="例如：笔记本导出的 wb 账本 2026-09-26">' +
+        '<input class="field" id="impDetail" placeholder="例如：笔记本导出的 wb 账本 2026-09-26">' +
         '<div class="hint">会记进来源台账。</div></div>' +
     '</div>' +
     '<div class="field"><label class="f">账号 JSON（数组或对象都行）</label>' +
       '<textarea id="pasteBox" placeholder="粘贴 wb-switch 条目 / auth 扁平形 / 插件 OAuth 嵌套形，三种形状都认"></textarea>' +
       '<div class="hint">导入成功后落盘并热加载号池。</div></div>' +
-    '<div class="row"><button class="pri" data-action="import-paste">导入到号池</button>' +
-      '<button data-action="pick-file">选本地文件</button>' +
+    '<div class="row"><button class="btn pri" data-action="import-paste">导入到号池</button>' +
+      '<button class="btn" data-action="pick-file">选本地文件</button>' +
       '<input type="file" id="filePick" accept=".json,.txt" class="hidden">' +
       '<span class="hint" style="margin:0">一条都没命中会原样报错，不会静默成功。</span></div>';
   return card("导入文件", "", body,
@@ -2130,8 +2358,900 @@ function acctActions(a){
       '" title="手动把这个号移出池子，不再承接请求">' + svg("ban") + '停用</button>';
   }
   if (!out) out = '<span class="hint">—</span>';
+  // —— 本地版本移植来的明细入口 ——
+  out += '<button class="tiny withico" data-action="pool-more" data-menu="' + esc(a.uid) + '" data-uid="' + esc(a.uid) +
+    '" aria-haspopup="menu" aria-expanded="false" title="余额明细 · 改备注 · 重新登录 · 复制 UID · 查重复 · 删除">' + svg("eye") + '</button>';
   return out;
 }
+
+function sec(ts){ return ts > 1e11 ? Math.round(ts / 1000) : ts; }
+
+function acctLost(a){
+  return !!(a.disabled && /12153|401|session|登录|token|refresh|credential|re-login/i.test(a.disabled_reason || ""));
+}
+
+function recoverOf(uid){
+  var list = (S.recover && S.recover.items) || [];
+  for (var i = 0; i < list.length; i++){ if (list[i].uid === uid) return list[i]; }
+  return null;
+}
+
+function acctRun(a){
+  if (a.disabled) return "disabled";
+  if (a.manual_disabled) return "off";
+  if (a.cooling || futureTime(a.breaker_until)) return "cool";
+  return "ok";
+}
+
+/* ==========================================================================
+   账号池明细能力（移植）：余额明细 / 恢复本机登录 / 重新登录 / 删除确认 /
+   备注 / 查重复。上游原本只有表格与 复活·启用·停用 三个动作。
+   ========================================================================== */
+function copyUid(uid){
+  if (navigator.clipboard && navigator.clipboard.writeText){
+    navigator.clipboard.writeText(uid).then(function(){ toast("ok", "已复制完整 UID", 1600); },
+      function(){ toast("info", uid, 6000); });
+  } else toast("info", uid, 6000);
+}
+
+function acctCredits(a){
+  var c = creditRowOf(a.uid), out = { n: null, note: "", packs: [], plan: "", unit: "" };
+  var one = function(amt, end){ return { n: "积分", a: amt, end: end, level: 0 }; };
+  if (c && c.ok){
+    out.n = c.remain; out.unit = c.unit || ""; out.plan = c.plan_summary || "";
+    if (c.note) out.note = c.note;
+    out.packs = (c.packs || []).map(function(p){ return { n: p.name || "积分", a: p.remain, end: sec(p.end), level: p.level || 0 }; });
+    // 上游没给逐包明细、但给了最早到期时刻：按「一包」记，列表上才看得到先烧谁。
+    if (!out.packs.length && c.next_expiry) out.packs = [one(c.remain, sec(c.next_expiry))];
+    return out;
+  }
+  if (a.credits){
+    out.n = a.credits; out.note = "池内值";
+    if (a.next_expiry) out.packs = [one(a.credits, sec(a.next_expiry))];
+    return out;
+  }
+  if (acctLost(a)) out.note = "登录失效，读不到";
+  else if (c && c.error) out.note = "余额查不到";
+  else if (c && c.note) out.note = c.note;
+  else out.note = "没有余额记录";
+  return out;
+}
+
+function acctView(a){
+  var uid = a.uid, r = recoverOf(uid), c = creditRowOf(uid), lost = acctLost(a);
+  var key = !!KEY_CLIENTS[a.producer || ""];
+  var v = {
+    uid: uid, nick: a.nickname || uid, client: a.producer || "none",
+    // 域只对 WorkBuddy 有意义（cn / global）；其他客户端不显示域标签。
+    realm: (a.producer || "") === "workbuddy" ? (a.realm || "cn") : "",
+    origin: "none", note: a.note || "",
+    login: lost ? "relogin" : (key ? "key" : "ok"), keyClient: key,
+    run: acctRun(a), cooling: !!a.cooling, breaker: futureTime(a.breaker_until),
+    reason: acctReason(a), okCount: a.success_count || 0,
+    fail: a.consecutive_fails || a.breaker_fails || 0, inflight: a.in_flight || 0,
+    exp: sec(a.expires_at) || 0, planTs: 0, models: (c && c.entitled_models) || [],
+    local: null, dups: [], a: a
+  };
+  var o = originOf(uid);
+  if (o && o.method) v.origin = o.method;
+  var cr = acctCredits(a);
+  v.credits = cr.n; v.creditNote = cr.note; v.packs = cr.packs; v.plan = cr.plan; v.unit = cr.unit;
+  // 长期密钥的号没有 token 到期，能回答「用到什么时候」的只有套餐有效期——标明口径。
+  var planTs = c && sec(c.expires_at);
+  if (!v.exp && planTs){ v.planTs = planTs; v.exp = planTs; }
+  if (r && r.in_pool){
+    if (recoverHit(r)) v.local = { kind: r.kind, from: r.kind_label || recoverKindLabel(r.kind) };
+    if (r.also_kinds && r.also_kinds.length) v.dups = r.also_kinds.map(recoverKindLabel);
+  }
+  return v;
+}
+
+var KEY_CLIENTS = { zcode: 1, opencode: 1, kilo: 1 };
+var REC_SUB = "扫一遍本机各客户端自己的登录态，按 UID 对回登录已失效的账号";
+var DAY = 86400000;
+var RING = 176;
+var dlgTriggers = new WeakMap();
+var recDone = null;
+var delUid = "", noteUid = "";
+var L = { mode: "add", uid: "", realm: "cn", note: "", stage: 1, err: "", errMsg: "", left: 600, total: 600,
+  opened: false, timer: null, poll: null, polledAt: 0, id: "", url: "", attempts: 0, seq: 0, busy: false, warn: "", openError: "",
+  held: null, result: null };
+var poolMenuBtn = null;
+function poolRow(a){
+  const relogin=a.login==="relogin",dup=a.dups&&a.dups.length;
+  const name='<td><div class="acct"><div class="nick"><b title="'+esc(a.nick)+'">'+esc(a.nick)+'</b>'+
+    (a.note?'<span class="pill mut">'+esc(a.note)+'</span>':'')+'</div>'+
+    '<div class="uidline"><span class="mono">'+esc(a.uid)+'</span>'+methodLabel(a.origin)+
+      (a.realm?realmTags(a.a||a):'')+'</div>'+
+    (dup?'<div class="sub2" title="'+esc(a.dups.map(function(d){return d.origin+"："+d.path;}).join("\n"))+'">已合并 '+dup+' 处重复来源</div>':'')+
+    '</div></td>';
+  const client='<td><span class="pill ok">'+producerName(a.client)+'</span></td>';
+  const src='<td><div class="tags"><span class="pill">'+methodLabel(a.origin)+'</span>'+
+    (a.realm?realmTags(a.a||a):"")+'</div></td>';
+  /* 积分格：金额 + 最近到期的那一包（时刻 + 天数）。点开是逐包明细和全池队列。 */
+  let credit;
+  if(a.credits===null){
+    credit='<td class="num"><span aria-hidden="true">—</span><span class="sub2 wrap2">'+esc(relogin?"登录失效，读不到":a.creditNote)+'</span></td>';
+  } else {
+    const np=nextPack(a),nd=np?packDays(np):0;
+    const line=np
+      ? '<span class="sub2 wrap2'+(nd<=7?" warn":"")+'" title="最近一包 '+esc(np.n)+' · '+fmtAmt(np.a)+' 积分 · '+packEnd(np)+' 到期">'+fmtDay(np.end)+' '+clockOf(np)+' · '+(nd<=0?"今天到期":nd+" 天")+'</span>'
+      : '<span class="sub2">'+esc(a.creditNote||"没有快到期的积分")+'</span>';
+    credit='<td class="num"><button class="cbtn" type="button" data-action="pool-credits" data-uid="'+a.uid+'" aria-label="查看 '+esc(a.nick)+' 的积分包和到期时间">'+
+      '<span class="numv">'+a.credits.toLocaleString("zh-CN")+'</span>'+line+'</button></td>';
+  }
+  /* 到期：凭证的到期时刻 + 剩余天数（已过期标红、7 天内标黄）；长期密钥写明是什么。 */
+  let exp;
+  if(a.login==="key"){
+    exp='<td><span class="pill mut">长期密钥</span><span class="sub2">'+esc(a.plan||"不用登录")+'</span></td>';
+  } else {
+    const dl=daysLeft(a.exp),tone=dl<0?"err":(dl<=7?"warn":"");
+    exp='<td><span class="mono">'+fmtDT(a.exp)+'</span><span class="sub2'+(tone?" "+tone:"")+'">'+
+      (dl<0?"已过期 "+(-dl)+" 天":"剩 "+dl+" 天")+'</span></td>';
+  }
+  let run;
+  if(relogin) run='<td><span class="pill err">登录已失效</span><span class="sub2 wrap2" title="'+esc(a.local?"本机还有这个号的可用登录态，可以直接找回":a.reason)+'">'+
+      (a.local?"本机有可用登录态":esc(a.reason))+'</span></td>';
+  else if(a.run==="cool") run='<td><span class="pill warn">冷却中</span><span class="sub2 wrap2" title="'+esc(a.reason)+'">剩 '+dur(a.coolLeft)+' · '+esc(a.reason)+'</span></td>';
+  else if(a.run==="off") run='<td><span class="pill warn">手动停用</span></td>';
+  else if(a.run==="disabled") run='<td><span class="pill err">已禁用</span><span class="sub2 wrap2" title="'+esc(a.reason)+'">'+esc(a.reason)+'</span></td>';
+  else run='<td><span class="pill ok">可用</span>'+(a.inflight?'<span class="sub2">处理中 '+a.inflight+' 个请求</span>':'')+'</td>';
+  /* 操作：每行一个带图标的小按钮（和原页面一致），其余收进「⋯」。 */
+  let act="";
+  if(relogin) act+=a.local
+      ? '<button class="btn tiny" type="button" data-action="pool-recover" data-uid="'+a.uid+'" title="本机还有这个号的登录态，点这里直接找回">'+svg("refresh")+'找回</button>'
+      : '<button class="btn tiny" type="button" data-action="pool-relogin" data-uid="'+a.uid+'" title="在浏览器里重新登录这个号">'+svg("refresh")+'重新登录</button>';
+  else if(a.run==="off") act+='<button class="btn tiny" type="button" data-action="acct" data-op="enable" data-uid="'+a.uid+'" title="你手动停用过的号，点这里重新启用">'+svg("power")+'启用</button>';
+  else if(a.run==="disabled") act+='<button class="btn tiny" type="button" data-action="acct" data-op="revive" data-uid="'+a.uid+'" title="清掉禁用标记，重新放回池子">'+svg("undo")+'复活</button>';
+  else act+='<button class="btn tiny" type="button" data-action="acct" data-op="disable" data-uid="'+a.uid+'" title="手动把这个号移出池子，不再承接请求">'+svg("ban")+'停用</button>';
+  act+='<button class="icbtn ghost" type="button" aria-haspopup="menu" aria-expanded="false" aria-label="更多操作：'+esc(a.nick)+'" data-menu="'+a.uid+'">'+dots()+'</button>';
+  return '<tr data-uid="'+a.uid+'"'+((a.run==="disabled"||a.run==="off")?' class="dim"':'')+'>'+
+    name+client+
+    '<td class="mcell">'+modelCell(a)+'</td>'+credit+exp+run+
+    '<td class="num"><span class="mono">'+a.okCount.toLocaleString("zh-CN")+'</span> / '+(a.fail?'<span class="bad">'+a.fail+'</span>':"0")+'</td>'+
+    '<td class="acts">'+act+'</td></tr>';
+}
+
+function poolMenuItems(v){
+  var a = v.a, relogin = v.login === "relogin", caps = poolCaps(), it = [];
+  if (caps.refresh && !relogin && !v.keyClient) it.push(["refresh", "刷新凭证", "马上向上游换一个新的访问凭证", "key", 0]);
+  if (caps.checkin && v.client === "workbuddy" && !relogin) it.push(["signin", "立即签到", "今天手动签到一次，顺便查最新余额", "signin", 0]);
+  if (v.local && !relogin) it.push(["recover", "从本机登录态更新", "本机有一份不一样的登录态，覆盖进号池", "refresh", 0]);
+  it.push(["note", "编辑备注", "只存在本机，用来区分账号", "pencil", 0]);
+  it.push(["copy", "复制 UID", "完整 UID，和 auths/ 里的凭证文件同名", "copy", 0]);
+  if (a.manual_disabled) it.push(["enable", "启用", "", "power", 0]);
+  else if (!a.disabled) it.push(["disable", "停用", "不再给这个号分配请求", "ban", 0]);
+  if (a.disabled){
+    it.push(relogin ? ["revive", "清除失效标记", "只清掉禁用标记；登录确实失效的话请重新登录", "undo", 0]
+                    : ["revive", "复活", "清掉禁用标记，重新放回池子", "undo", 0]);
+  }
+  it.push(["-", "", "", "", 0]);
+  it.push(["delete", "删除账号", "从号池移除，并删除本机的凭证文件", "trash", 1]);
+  return it.map(function(x){
+    if (x[0] === "-") return "<hr>";
+    return '<li role="none"><button type="button" role="menuitem" data-mi="' + x[0] + '" data-uid="' + esc(v.uid) + '"' +
+      (x[4] ? ' class="danger"' : "") + '>' + svg(x[3]) + '<span>' + x[1] + (x[2] ? '<small>' + x[2] + '</small>' : "") +
+      '</span></button></li>';
+  }).join("");
+}
+
+function placeMenu(m, btn){
+  var r = btn.getBoundingClientRect();
+  var left = Math.min(Math.max(8, r.right - m.offsetWidth), window.innerWidth - m.offsetWidth - 8);
+  var top = r.bottom + 4;
+  if (top + m.offsetHeight > window.innerHeight - 88) top = Math.max(8, r.top - m.offsetHeight - 4);
+  m.style.left = left + "px";
+  m.style.top = top + "px";
+}
+
+function openMenu(btn){
+  var v = poolByUid(btn.dataset.menu), m = $("#menu");
+  if (!v || !m) return;
+  m.innerHTML = poolMenuItems(v);
+  m.hidden = false;
+  poolMenuBtn = btn;
+  btn.setAttribute("aria-expanded", "true");
+  placeMenu(m, btn);
+  var first = $("button", m);
+  if (first) first.focus();
+}
+
+function closeMenu(refocus){
+  var m = $("#menu");
+  if (!m || m.hidden) return;
+  m.hidden = true;
+  if (poolMenuBtn){
+    poolMenuBtn.setAttribute("aria-expanded", "false");
+    if (refocus) poolMenuBtn.focus({ preventScroll: true });
+    poolMenuBtn = null;
+  }
+}
+
+function toggleMenu(btn){
+  if (poolMenuBtn === btn && !$("#menu").hidden) closeMenu(true);
+  else { closeMenu(false); openMenu(btn); }
+}
+
+async function poolMenuAction(mi, uid, trigger){
+  var v = poolByUid(uid);
+  if (!v) return;
+  if (mi === "copy"){ copyUid(uid); return; }
+  if (mi === "note"){ openNote(v, trigger); return; }
+  if (mi === "delete"){ openDelete(v, trigger); return; }
+  if (mi === "refresh"){ await refreshAccount(uid); return; }
+  if (mi === "signin"){ await checkinAccount(uid); return; }
+  if (mi === "recover"){ await recoverOne(uid, trigger); return; }
+  if (mi === "enable" || mi === "disable" || mi === "revive"){ await acctOp(uid, mi); focusRow(uid); }
+}
+
+function poolCaps(){
+  // 后端目前不返回 admin_caps。原型没有这个门，菜单里「刷新凭证」「立即签到」是常驻项。
+  // 这里保持兼容：后端给了就按它；没给（undefined）就默认允许，避免功能被静默吞掉。
+  var c = (S.status && S.status.admin_caps) || {};
+  if (c.refresh === undefined) c.refresh = true;
+  if (c.checkin === undefined) c.checkin = true;
+  return c;
+}
+
+function fmtDT(ts){const d=new Date(ts*1000);return p2(d.getMonth()+1)+"-"+p2(d.getDate())+" "+p2(d.getHours())+":"+p2(d.getMinutes());}
+
+function fmtDay(ts){const d=new Date(ts*1000);return p2(d.getMonth()+1)+"-"+p2(d.getDate());}
+
+function clockOf(p){const d=new Date(p.end*1000);return p2(d.getHours())+":"+p2(d.getMinutes());}
+
+function daysLeft(ts){return Math.floor((ts*1000-Date.now())/DAY);}
+
+function dur(s){return s<60?s+" 秒":Math.round(s/60)+" 分钟";}
+
+function dots(){return '<svg class="i" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="5" cy="12" r="1.7"/><circle cx="12" cy="12" r="1.7"/><circle cx="19" cy="12" r="1.7"/></svg>';}
+
+var poolViewCache = null;
+var credUid = "";
+
+function openCredits(uid, trigger){
+  var v = poolByUid(uid);
+  if (!v) return;
+  credUid = uid;
+  drawCredits();
+  showDlg($("#dlgCredits"), trigger);
+}
+
+function openNote(v, trigger){
+  noteUid = v.uid;
+  $("#noteWho").textContent = "「" + v.nick + "」";
+  $("#noteEdit").value = v.note || "";
+  showDlg($("#dlgNote"), trigger);
+  requestAnimationFrame(function(){ $("#noteEdit").select(); });
+}
+
+function openRelogin(uid, trigger){
+  var v = poolByUid(uid);
+  if (!v) return;
+  L.mode = "relogin"; L.uid = uid; L.realm = v.realm || "cn"; L.note = v.note || "";
+  startLogin(2, trigger);
+  announce("正在等待登录 " + v.nick);
+  beginLogin();
+}
+
+function openDelete(v, trigger){
+  delUid = v.uid;
+  $("#delBody").innerHTML = '会把「<b>' + esc(v.nick) + '</b>」从号池移除，并删除本机的凭证文件。之后不会再给它分配请求。';
+  showDlg($("#dlgDelete"), trigger);
+}
+
+function openDups(trigger){
+  var views = poolViews(), list = views.filter(function(v){ return v.dups.length; });
+  $("#dupTitle").textContent = "已合并 " + poolDupCount(views) + " 处重复来源";
+  $("#dupBody").innerHTML = (list.length
+    ? '<table class="ltab lft"><colgroup><col style="width:34%"><col style="width:22%"><col style="width:44%"></colgroup>' +
+      '<thead><tr><th scope="col">账号</th><th scope="col">号池里记的来源</th><th scope="col">本机其他来源</th></tr></thead><tbody>' +
+      list.map(function(v){
+        return '<tr><td><b>' + esc(v.nick) + '</b><span class="uidline">' + esc(v.uid) + '</span></td>' +
+          '<td><span class="tag pill ok">' + esc(v.origin === "none" ? "未标注" : methodLabel(v.origin)) + '</span></td>' +
+          '<td>' + v.dups.map(function(k){ return '<div class="dupsr"><span class="tag pill">' + esc(k) + '</span></div>'; }).join("") + '</td></tr>';
+      }).join("") + '</tbody></table>'
+    : '<p class="bodyp">现在没有重复的账号。</p>') +
+    '<p class="hintp">UID 相同就是同一个号：号池只留一行、只参与一次调度。这里列出的是本机其他客户端里也有这个号登录态的地方。</p>';
+  showDlg($("#dlgDups"), trigger);
+}
+
+async function loadRecover(){
+  try { S.recover = await api("/admin/recover"); } catch (e) { S.recover = null; }
+}
+
+function drawCredits(){
+  var v = poolByUid(credUid), body = $("#credBody"), dlg = $("#dlgCredits");
+  if (!v || !body || !dlg) return;
+  var top = dlg.scrollTop;   // 对话框自己滚（dialog{overflow:auto}），重画后把滚动位置放回去
+  $("#credTitle").textContent = v.nick;
+  $("#credSub").textContent = producerName(v.client) + (v.realm ? " · " + (REALM_LABEL[v.realm] || v.realm) : "") +
+    (v.creditNote ? " · " + v.creditNote : "");
+  body.innerHTML = credBody(v);
+  dlg.scrollTop = top;
+}
+
+function drawRecover(){
+  var body = $("#recBody"), foot = $("#recFoot"), lost = poolLost();
+  if (!body || !foot) return;
+  var items = (S.recover && S.recover.items) || [], srcs = (S.recover && S.recover.sources) || [];
+  var cands = recoverCandidates(), hitN = cands.filter(function(c){ return c.lost; }).length;
+  $("#recSub").textContent = recDone ? "能找回的已经处理完；其余的本机没有可用登录态，需要你自己登录。" : REC_SUB;
+  if (recDone){
+    var left = lost.filter(function(v){ return !recDone.some(function(d){ return d.uid === v.uid; }); });
+    body.innerHTML = '<div class="donebox"><div class="bigcheck">' + svg("check") + '</div><div><h3>' +
+        (recDone.length ? '已从本机找回 ' + recDone.length + ' 个账号' : '没有可找回的账号') + '</h3>' +
+        (recDone.length ? '<ul class="rlist">' + recDone.map(function(r){
+          return '<li><span><b>' + esc(r.nick) + '</b><span class="sub2">来自 ' + esc(r.from) + '</span></span><span class="tag pill ok">登录态已更新</span></li>';
+        }).join("") + '</ul>' : '<p class="hintp" style="margin:0">本机没有能对上这些失效账号的登录态。</p>') + '</div></div>' +
+      (left.length ? '<p class="bodyp" style="margin-top:16px">还有 ' + left.length + ' 个登录已失效的账号：</p>' +
+        '<ul class="rlist" style="margin-top:8px">' + left.map(function(v){
+          return '<li><span><b>' + esc(v.nick) + '</b><span class="sub2" title="' + esc(v.reason) + '">' + esc(v.reason) + '</span></span>' +
+            (v.local
+              ? '<button class="tiny withico" type="button" data-recover="' + esc(v.uid) + '" title="本机还有这个号的登录态，点这里直接找回">' + svg("refresh") + '找回</button>'
+              : '<button class="tiny withico" type="button" data-relogin-dlg="' + esc(v.uid) + '" title="在浏览器里重新登录这个号">' + svg("refresh") + '去登录</button>') +
+            '</li>';
+        }).join("") + '</ul>' : '') +
+      (recDone.length ? '<p class="hintp">被找回的号已清掉失效标记、重新参与请求分配，不用重启网关。</p>' : '');
+    foot.innerHTML = '<button class="btn pri" type="button" data-close>完成</button>';
+    return;
+  }
+  if (!S.recover){
+    body.innerHTML = '<p class="bodyp">对账结果没有读出来：这个端点要求 config.json 里 admin.enabled=true。</p>';
+    foot.innerHTML = '<button class="btn pri" type="button" data-close>关闭</button>';
+    return;
+  }
+  var rows = srcs.map(function(s){
+    var cs = cands.filter(function(c){ return c.kind === s.kind; });
+    var cell = cs.length
+      ? cs.map(function(c){
+          return '<label class="dupsr"><input type="checkbox" data-rec="' + esc(c.uid) + '"' + (c.lost ? " checked" : "") + '>' +
+            '<span><b>' + esc(c.nick) + '</b></span>' +
+            (c.lost ? '<span class="tag pill err">登录已失效</span>' : '<span class="tag pill">还能用，本机登录态有更新</span>') + '</label>';
+        }).join("")
+      : '<span class="sub2" style="margin:0">没有匹配</span>';
+    return '<tr' + (cs.length ? ' class="hit"' : "") + '><td><b>' + esc(s.label) + '</b>' +
+      (s.note ? '<span class="sub2 wrap2" title="' + esc(s.note) + '">' + esc(s.note) + '</span>' : '') + '</td>' +
+      '<td><span class="tag pill ' + (s.available ? "ok" : "mut") + '">' + (s.available ? "可读" : "读不到") + '</span></td>' +
+      '<td class="num">' + (s.available ? s.count : "—") + '</td><td>' + cell + '</td></tr>';
+  }).join("");
+  body.innerHTML = '<div class="lsum"><span>登录已失效 <b>' + lost.length + '</b> 个</span>' +
+    '<span>本机能找回 <b>' + hitN + '</b> 个</span><span>需要自己登录 <b>' + Math.max(0, lost.length - hitN) + '</b> 个</span></div>' +
+    (srcs.length
+      ? '<table class="ltab lft"><colgroup><col style="width:38%"><col style="width:16%"><col style="width:12%"><col style="width:34%"></colgroup>' +
+        '<thead><tr><th scope="col">本机登录态</th><th scope="col">能否读取</th><th scope="col" class="num">账号</th><th scope="col">能找回谁</th></tr></thead><tbody>' +
+        rows + '</tbody></table>'
+      : '<p class="bodyp">这台机器上没有配置任何可读的客户端登录态来源。</p>') +
+    '<p class="hintp">' + (cands.length
+      ? '只读取 UID 相同的那一份登录态，不动本机其他账号。找回后清掉失效标记，凭证到期由网关自动续。勾选框只默认勾上登录已失效的号；其余是「号还能用、但本机的登录态更新了」，要不要一并覆盖由你决定。'
+      : '本机没有能对上这些失效账号的登录态，只能重新登录。标「读不到」的来源，把鼠标放上去能看到原因。') + '</p>';
+  foot.innerHTML = '<button class="btn" type="button" data-close>取消</button>' +
+    (cands.length ? '<button class="btn pri" type="button" id="recOk"' + (hitN ? "" : " disabled") + '>找回 ' + hitN + ' 个</button>' : '');
+}
+
+async function refreshAccount(uid){
+  var v = poolByUid(uid);
+  if (!v) return;
+  try {
+    var r = await api("/admin/accounts/" + encodeURIComponent(uid) + "/refresh", { method: "POST", body: {} });
+    toast("ok", "已为「" + v.nick + "」换到新的访问凭证" + (r && r.expires_at ? "，到期 " + fmtTime(r.expires_at) : ""), 4200);
+    await loadStatus();
+    render();
+    focusRow(uid);
+  } catch (e){
+    toast("err", "刷新凭证失败：" + ((e && e.message) || e), 9000);
+  }
+}
+
+async function checkinAccount(uid){
+  var v = poolByUid(uid);
+  if (!v) return;
+  try {
+    var r = await api("/admin/accounts/" + encodeURIComponent(uid) + "/checkin", { method: "POST", body: {} });
+    toast((r && r.ok) ? "ok" : "err", "「" + v.nick + "」" + ((r && r.note) || "已签到") +
+      (r && r.credits ? "，余额 " + fmtAmt(r.credits, v.unit) : ""), 5200);
+    await loadStatus();
+    await loadCredits(true);   // 逐包明细跟着签到变了：不等 10 分钟缓存
+    focusRow(uid);
+  } catch (e){
+    toast("err", "签到失败：" + ((e && e.message) || e), 9000);
+  }
+}
+
+async function recoverOne(uid, trigger){
+  var v = poolByUid(uid);
+  if (!v) return;
+  if (!v.local){
+    toast("err", "本机没有「" + v.nick + "」可用的登录态，只能重新登录", 4200);
+    openRelogin(uid, trigger);
+    return;
+  }
+  $("#dlgRecover").close();
+  recDone = null;
+  await runRecover([{ uid: uid, kind: v.local.kind, nick: v.nick, from: v.local.from, lost: v.login === "relogin" }]);
+}
+
+async function saveNote(uid, note){
+  try {
+    await api("/admin/accounts/" + encodeURIComponent(uid) + "/note", { method: "POST", body: { note: note } });
+    toast("ok", note ? "备注已保存" : "备注已清除", 2600);
+    await loadStatus();
+    render();
+    focusRow(uid);
+  } catch (e){
+    toast("err", "备注没保存：" + ((e && e.message) || e), 9000);
+  }
+}
+
+async function deleteAccount(){
+  var uid = delUid, v = poolByUid(uid);
+  delUid = "";
+  $("#dlgDelete").close();
+  if (!uid) return;
+  try {
+    var r = await api("/admin/accounts/" + encodeURIComponent(uid), { method: "DELETE" });
+    if (r && r.still_in_pool) toast("info", "已移出号池，但凭证文件没删掉（下次重扫可能回来），请检查 auths 目录", 9000);
+    else toast("ok", "已删除「" + (v ? v.nick : uid) + '」，之后可以重新登录加回来');
+    await Promise.all([loadStatus(), loadOrigins(), loadRecover(), loadHealth()]);
+    render();
+    var f = $("[data-add]");
+    if (f) f.focus({ preventScroll: true });
+  } catch (e){
+    toast("err", "删除失败：" + ((e && e.message) || e), 9000);
+  }
+}
+
+function poolByUid(uid){
+  var list = poolViews();
+  for (var i = 0; i < list.length; i++){ if (list[i].uid === uid) return list[i]; }
+  return null;
+}
+
+function showDlg(d, trigger){
+  if (!d.open){
+    dlgTriggers.set(d, trigger || document.activeElement);
+    d.showModal();
+  }
+}
+
+/* openAdd 添加账号：清空登录态、从第 1 步（选版本）开始走登录流程。
+   与 openRelogin 的区别：那是给某个已有账号重新登录，这是新加一个号。 */
+function openAdd(trigger){
+  L.mode = "add"; L.account = null; L.uid = "";
+  startLogin(1, trigger);
+  announce("添加账号：先选择版本");
+}
+
+function startLogin(stage, trigger){
+  stopWait();
+  L.stage = stage; L.err = ""; L.errMsg = ""; L.attempts = 0; L.result = null;
+  drawDialog();
+  showDlg($("#dlgLogin"), trigger);
+  focusDialog();
+}
+
+function announce(msg){ var el = $("#dlgLive"); if (el) el.textContent = msg; }
+
+async function beginLogin(){
+  stopWait();
+  L.stage = 2; L.err = ""; L.errMsg = ""; L.warn = ""; L.held = null; L.result = null; L.openError = "";
+  L.busy = true; L.left = L.total; L.attempts += 1;
+  L.seq += 1;
+  var seq = L.seq;
+  drawDialog(); focusDialog();
+  announce("正在向授权服务要登录链接");
+  try {
+    var r = await api("/admin/login/start", { method: "POST", body: { realm: L.realm, note: L.note, overwrite: L.mode === "relogin", open: true } });
+    if (seq !== L.seq) return;       // 用户中途关了对话框又重开：这次的结果作废
+    L.id = r.id; L.url = r.url; L.realm = r.realm || L.realm;
+    L.total = r.expires_in || 600; L.left = L.total;
+    L.openError = r.open_error || ""; L.busy = false; L.opened = !L.openError;
+    startWait(); drawDialog(); focusDialog();
+    announce(L.openError ? "授权链接已生成，但系统浏览器没打开：请复制链接到浏览器" : "授权链接已生成，等你在浏览器里登录");
+  } catch (e){
+    if (seq !== L.seq) return;
+    L.busy = false; L.err = "upstream"; L.errMsg = (e && e.message) || "";
+    drawDialog(); focusDialog(); announce("授权服务不可用");
+  }
+}
+
+function poolViews(){
+  var st = S.status, src = [st, S.credits, S.origins, S.recover];
+  if (poolViewCache && src.every(function(x, i){ return poolViewCache.src[i] === x; })) return poolViewCache.list;
+  poolViewCache = { src: src, list: ((st && st.accounts) || []).map(acctView) };
+  return poolViewCache.list;
+}
+
+function poolDupCount(views){ return views.reduce(function(s, v){ return s + v.dups.length; }, 0); }
+
+function credBody(v){
+  var a = v.a, ps = (v.packs || []).slice().sort(function(x, y){ return x.end - y.end; });
+  var live = ps.filter(function(p){ return p.a > 0 && p.end > nowSec(); });
+  var np = nextPack(v), i;
+  var near = 0, soon = 0;
+  for (i = 0; i < live.length; i++){
+    var dys = packDays(live[i]);
+    if (dys <= 7) near += live[i].a;
+    if (dys <= 14) soon += live[i].a;
+  }
+  var sum = '<div class="pksum"><div><div class="k">当前余额</div><div class="v">' + (v.credits === null ? "—" : fmtAmt(v.credits, v.unit)) + '</div></div>' +
+    '<div><div class="k">7 天内到期</div><div class="v"' + (near ? ' style="color:var(--warn-fg)"' : "") + '>' + fmtAmt(near, v.unit) + '</div></div>' +
+    '<div><div class="k">14 天内到期</div><div class="v">' + fmtAmt(soon, v.unit) + '</div></div>' +
+    '<div><div class="k">积分包</div><div class="v">' + ps.length + '</div></div></div>';
+  if (!ps.length){
+    return sum + '<p class="hintp" style="margin-top:14px">这个号的积分没有按包记录（' +
+      esc(v.keyClient ? "套餐额度或长期密钥" : "上游这次没给明细") + '），所以看不到逐包到期时间。</p>';
+  }
+  var rows = ps.map(function(p){
+    var dl = packDays(p), dead = p.a <= 0 || p.end <= nowSec();
+    var st = dead ? '<span class="tag pill mut">已用完</span>'
+      : (dl <= 7 ? '<span class="tag pill warn">' + dl + ' 天</span>' : (dl <= 14 ? '<span class="tag pill">' + dl + ' 天</span>' : '<span class="tag pill mut">长期</span>'));
+    var isNext = np && p === np;
+    return '<tr' + (dead ? ' style="opacity:.55"' : "") + '><td class="pname">' + esc(p.n) + (isNext ? ' <span class="tag pill ok">下一包</span>' : '') + '</td>' +
+      '<td class="amt">' + fmtAmt(p.a, v.unit) + '</td>' +
+      '<td class="end">' + packEnd(p) + '</td><td class="left">' + st + '</td></tr>';
+  }).join("");
+  /* 队列位置：按「时刻」而不是「天」排队；同一刻的号算一档，一起分摊。 */
+  var rank = "";
+  if (np && inQueue(v)){
+    var pos = queuePos(v), share = sameMomentCount(v);
+    var peers = poolViews().filter(function(x){
+      return x !== v && inQueue(x) && nextPack(x) && isSameMoment(nextPack(x), np);
+    }).map(function(x){ return x.nick; });
+    if (pos){
+      rank = '<p class="hintp" style="margin-top:10px">全池队列里排第 <b>' + pos + '</b> 位（按到期时刻，不是按天）。' +
+        (share > 1 ? '和「' + peers.map(esc).join('」「') + '」同一刻到期，这 <b>' + share + '</b> 个号一起分摊到那一刻之前的请求，不是只烧一个。'
+                   : '这一刻只有它自己，轮到就是它。') + '</p>';
+    }
+  }
+  /* 全池队列：只显示最近 6 档，让「同一刻」这件事看得见。 */
+  var all = poolPacks(), qrows = "", seen = {}, shown = 0;
+  for (i = 0; i < all.length && shown < 6; i++){
+    var key = Math.floor(all[i].p.end / 60);
+    if (seen[key]) continue;
+    seen[key] = 1; shown += 1;
+    var group = momentAccounts(all[i].p.end);
+    var sum = group.reduce(function(s, x){ return s + x.sum; }, 0);
+    var mine = group.some(function(x){ return x.v === v; });
+    qrows += '<tr' + (mine ? ' class="mine"' : "") + '><td class="pname"><span class="qk">' + packEnd(all[i].p) + '</span>' +
+      (group.length > 1 ? ' <span class="tag pill mut">' + group.length + ' 个号</span>' : '') + '</td>' +
+      '<td class="amt">' + fmtAmt(sum, all[i].v.unit) + '</td>' +
+      '<td class="end">' + group.map(function(x){ return esc(x.v.nick); }).join("、") + '</td></tr>';
+  }
+  var poolNext = a.next_expiry ? fmtTime(a.next_expiry) : "没记";
+  return sum + '<table class="pkt"><caption class="sr">这个号的积分包，按到期时刻从早到晚</caption>' +
+    '<thead><tr><th scope="col">积分包</th><th scope="col" class="num">剩余</th><th scope="col" class="num">到期时刻</th><th scope="col" class="num">剩余</th></tr></thead>' +
+    '<tbody>' + rows + '</tbody></table>' + rank +
+    (a.next_expiry ? '<p class="hintp">号池选号时记的下一包到期：' + esc(poolNext) + '。和上面的明细对不上，说明签到后上游又发了新包，下一次余额刷新会同步。</p>' : "") +
+    '<h3 class="qtitle">全池队列（最近 ' + shown + ' 个到期时刻）</h3>' +
+    (qrows ? '<table class="pkt qtab"><caption class="sr">全池按到期时刻排队的队列</caption>' +
+      '<thead><tr><th scope="col">到期时刻</th><th scope="col" class="num">积分合计</th><th scope="col">这一刻到期的号</th></tr></thead>' +
+      '<tbody>' + qrows + '</tbody></table>' : '<p class="hintp" style="margin-top:6px">全池现在没有带到期时间的积分包。</p>') +
+    '<div class="rule"><b>选号怎么用这些到期时间</b><p>先挑「最着急」的一档：有 7 天内到期积分的号优先，其次 14 天内，再是其他。' +
+    '同一档里按「最早到期的那一包」排到<b>分钟</b>：16:51 到期的排在 20:52 前面，哪怕同一天。' +
+    '同一分钟到期的几个号算一档，一起分摊这一档的请求，避免只烧一个、其他作废；同一档内才按余额和闲置时长加权随机，防止总打同一个号。</p></div>';
+}
+
+function poolLost(){ return poolViews().filter(function(v){ return v.login === "relogin"; }); }
+
+function recoverCandidates(){
+  var lost = {};
+  poolLost().forEach(function(v){ lost[v.uid] = v; });
+  var out = [];
+  ((S.recover && S.recover.items) || []).forEach(function(r){
+    if (!r.in_pool || !recoverHit(r)) return;   // 只管已在号池里的号；本机有、池里没有的走「获取源」导入
+    var lv = lost[r.uid];
+    out.push({
+      uid: r.uid, kind: r.kind, lost: !!lv,
+      nick: r.nickname || (lv && lv.nick) || (r.pool && r.pool.nickname) || r.uid,
+      from: r.kind_label || recoverKindLabel(r.kind)
+    });
+  });
+  out.sort(function(x, y){ return (y.lost ? 1 : 0) - (x.lost ? 1 : 0); });
+  return out;
+}
+
+function focusRow(uid){
+  var tr = $('#poolBody tr[data-uid="' + uid + '"]');
+  var b = tr && (tr.querySelector("[data-menu]") || tr.querySelector(".acts button"));
+  if (b) b.focus({ preventScroll: true });
+}
+
+function fmtAmt(v, unit){
+  v = Number(v) || 0;
+  if (unit === "token") return fmtNum(v, "token");
+  return (Math.round(v * 100) / 100).toLocaleString("zh-CN");
+}
+
+async function runRecover(cands){
+  if (S.recoverBusy || !cands.length) return;
+  S.recoverBusy = true;
+  var btn = $("#recOk");
+  if (btn) btn.disabled = true;
+  var byKind = {}, done = [], errs = [], kind;
+  cands.forEach(function(c){ (byKind[c.kind] = byKind[c.kind] || []).push(c); });
+  for (kind in byKind){
+    var list = byKind[kind];
+    try {
+      var r = await api("/admin/recover", { method: "POST", body: { kind: kind, ids: list.map(function(c){ return c.uid; }) } });
+      var res = (r && r.result) || {};
+      (res.imported || []).forEach(function(uid){
+        var c = list.filter(function(x){ return x.uid === uid; })[0];
+        done.push(c || { uid: uid, nick: uid, from: recoverKindLabel(kind) });
+      });
+      (res.errors || []).forEach(function(e){ errs.push(e); });
+    } catch (e){
+      errs.push(recoverKindLabel(kind) + "：" + ((e && e.message) || e));
+    }
+  }
+  S.recoverBusy = false;
+  await Promise.all([loadStatus(), loadOrigins(), loadRecover()]);
+  recDone = done;
+  if (done.length) toast("ok", "已从本机找回 " + done.length + " 个账号", 4200);
+  if (errs.length) toast("err", "有 " + errs.length + " 个没找回：" + errs.slice(0, 2).join("；"), 9000);
+  // 对话框后面的列表和横幅也要跟着变：找回对话框是开着的时候，只重画对话框的话，
+  // 背后的「N 个账号登录已失效」和那一行会一直停在旧状态，直到下一次 15–30 秒的轮询。
+  render();
+  if ($("#dlgRecover").open){
+    drawRecover();
+    var f = $("#dlgRecover [data-close]"); if (f) f.focus();
+  } else if (done.length) focusRow(done[0].uid);
+}
+
+function stopWait(){
+  clearTimeout(L.timer); clearTimeout(L.poll);
+  L.timer = null; L.poll = null;
+}
+
+function drawDialog(){
+  var st = L.stage, dlg = $("#dlgLogin");
+  if (!dlg) return;
+  var v = L.mode === "relogin" ? poolByUid(L.uid) : null;
+  var verb = L.mode === "add" ? "添加账号" : "重新登录";
+  $("#loginStep1").hidden = st !== 1;
+  $("#loginStep2").hidden = st !== 2;
+  $("#loginStep3").hidden = st !== 3;
+  $("#dlgStep").textContent = verb + " · 第 " + st + " 步，共 3 步";
+  var foot = "";
+  if (st === 1){
+    $("#dlgTitle").textContent = "登录一个新账号";
+    $("#dlgSub").textContent = "登录 WorkBuddy 账号（国内版或国际版）。登录完成后账号自动进入号池，不用重启网关。";
+    var r = $('#loginStep1 input[name="realm"][value="' + L.realm + '"]');
+    if (r) r.checked = true;
+    $("#noteInput").value = L.note;
+    foot = '<button class="btn" type="button" data-close>取消</button><button class="btn pri" type="submit" form="loginStep1">生成授权链接</button>';
+  } else if (st === 2){
+    $("#dlgTitle").textContent = v ? "在浏览器里登录 " + v.nick : "在浏览器里登录" + (L.realm === "global" ? "国际版" : "国内版") + "账号";
+    $("#dlgSub").textContent = v
+      ? "用这个账号本人登录。登录成功后，新的凭证会替换掉已经失效的那份。"
+      : "登录页已经准备好。完成后回到这里，账号会自动进池。";
+    var who = $("#who");
+    who.hidden = !v;
+    who.innerHTML = v ? '<div><b>' + esc(v.nick) + '</b><span>' + esc(producerName(v.client)) + ' · ' +
+      esc(REALM_LABEL[v.realm] || "") + (v.login === "relogin" ? " · 登录已失效" : "") + '</span></div>' : "";
+    $("#loginSteps").innerHTML = stepsHtml(v);
+    var ep = $("#errPanel"), wp = $("#waitPanel");
+    if (L.err){ wp.hidden = true; ep.hidden = false; ep.innerHTML = errHtml(); }
+    else { ep.hidden = true; ep.innerHTML = ""; wp.hidden = false; wp.innerHTML = waitHtml(); }
+    foot = '<button class="btn" type="button" data-close>取消</button>';
+  } else {
+    $("#dlgTitle").textContent = L.mode === "add" ? "账号已加入" : "登录已恢复";
+    $("#dlgSub").textContent = "";
+    $("#loginStep3").innerHTML = doneHtml();
+    var nextLost = L.mode === "relogin" ? poolLost().filter(function(x){ return x.uid !== L.uid; })[0] : null;
+    foot = (nextLost ? '<button class="btn" type="button" data-relogin-next="' + esc(nextLost.uid) + '">下一个：' + esc(nextLost.nick) + '</button>' : "") +
+      (L.mode === "add"
+        ? '<button class="btn" type="button" data-again>再添加一个</button><button class="btn pri" type="button" data-close>完成</button>'
+        : '<button class="btn pri" type="button" data-close>完成</button>');
+  }
+  $("#dlgFoot").innerHTML = foot;
+}
+
+function focusDialog(){
+  requestAnimationFrame(function(){
+    var el = null;
+    if (L.stage === 1) el = $('#loginStep1 input[name="realm"]:checked');
+    else if (L.stage === 2) el = L.err ? $("#errPanel [data-fix]") : $("#btnOpen");
+    else el = $("#dlgFoot .pri") || $("#dlgFoot [data-close]");
+    if (el && el.offsetParent) el.focus();
+  });
+}
+
+function startWait(){
+  stopWait();
+  L.left = L.total;
+  tickWait();
+  L.timer = setInterval(function(){
+    L.left -= 1;
+    tickWait();
+    if (L.left <= 0){
+      stopWait(); L.err = "timeout";
+      drawDialog(); focusDialog(); announce("登录超时：授权链接已失效");
+    }
+  }, 1000);
+  schedulePoll(600);
+}
+
+function nowSec(){ return Date.now() / 1000; }
+
+function nextPack(v){
+  var ps = livePacks(v); if (!ps.length) return null;
+  return ps.reduce(function(m, p){ return p.end < m.end ? p : m; });
+}
+
+function packDays(p){ return Math.max(0, Math.ceil((p.end - nowSec()) * 1000 / DAY)); }
+
+function packEnd(p){ var d = new Date(p.end * 1000); return p2(d.getMonth() + 1) + "/" + p2(d.getDate()) + " " + p2(d.getHours()) + ":" + p2(d.getMinutes()); }
+
+function inQueue(v){ return v.login !== "relogin" && v.run !== "disabled" && v.run !== "off"; }
+
+function queuePos(v){
+  var np = nextPack(v); if (!np) return null;
+  var all = poolPacks();
+  for (var i = 0; i < all.length; i++){ if (Math.floor(all[i].p.end / 60) === Math.floor(np.end / 60)) return i + 1; }
+  return null;
+}
+
+function sameMomentCount(v){
+  var np = nextPack(v); if (!np) return 1;
+  var seen = {};
+  poolViews().forEach(function(x){
+    if (!inQueue(x)) return;
+    if (livePacks(x).some(function(p){ return isSameMoment(p, np); })) seen[x.uid] = 1;
+  });
+  return Object.keys(seen).length;
+}
+
+function isSameMoment(a, b){ return Math.floor(a.end / 60) === Math.floor(b.end / 60); }
+
+function poolPacks(){
+  var out = [];
+  poolViews().forEach(function(v){ if (inQueue(v)) livePacks(v).forEach(function(p){ out.push({ v: v, p: p }); }); });
+  return out.sort(function(x, y){ return x.p.end - y.p.end; });
+}
+
+function momentAccounts(end){
+  var key = Math.floor(end / 60), out = [];
+  poolViews().forEach(function(x){
+    if (!inQueue(x)) return;
+    var ps = livePacks(x).filter(function(p){ return Math.floor(p.end / 60) === key; });
+    if (ps.length) out.push({ v: x, packs: ps, sum: ps.reduce(function(s, p){ return s + p.a; }, 0) });
+  });
+  return out;
+}
+
+function recoverHit(r){ return !!(r && r.usable && r.changed); }
+
+function recoverKindLabel(k){
+  var list = (S.recover && S.recover.sources) || [];
+  for (var i = 0; i < list.length; i++){ if (list[i].kind === k) return list[i].label || k; }
+  var m = CAND_IMPORT_META[k];
+  return (m && m.detail) || k;
+}
+
+function stepsHtml(v){
+  return '<li class="done"><span class="sdot" aria-hidden="true">' + svg("check") + '</span><span><b>选择版本</b><small>' + esc(realmName(L.realm)) + '</small></span></li>' +
+    '<li class="cur" aria-current="step"><span class="sdot" aria-hidden="true">2</span><span><b>在浏览器里登录</b><small>登录页会在系统浏览器里打开</small></span></li>' +
+    '<li><span class="sdot" aria-hidden="true">3</span><span><b>' + (L.mode === "relogin" ? "恢复这个账号" : "自动进入号池") + '</b><small>' +
+    (L.mode === "relogin" ? "清除失效标记，重新参与分配" : "不用重启网关") + '</small></span></li>';
+}
+
+function errHtml(){
+  var cancel = '<button class="btn" type="button" data-close>取消</button>';
+  if (L.err === "timeout"){
+    return box("err", "clock", "授权链接已失效", "没有在有效期内检测到登录。链接只能用一次，重新生成一个再试。",
+      cancel + '<button class="btn pri" type="button" data-fix="retry">重新生成链接</button>');
+  }
+  if (L.err === "upstream"){
+    return box("err", "warn", "授权服务暂时不可用",
+      "没有连上游的授权服务（国内版 codebuddy.cn / 国际版 workbuddy.ai）。多半是网络问题，稍等一下再试。" +
+      (L.attempts > 1 ? "已经试过 " + L.attempts + " 次，还是没连上。" : ""),
+      cancel + '<button class="btn pri" type="button" data-fix="retry">重试</button>');
+  }
+  if (L.err === "dup"){
+    var nk = (L.held && (L.held.nickname || L.held.uid)) || "";
+    return box("warn", "warn", "这个账号已经在池里了",
+      '「<b>' + esc(nk) + '</b>」是已经添加过的账号。要用这次的新登录替换它的旧凭证吗？',
+      '<button class="btn" type="button" data-close>先不替换</button><button class="btn pri" type="button" data-fix="overwrite">替换并恢复</button>');
+  }
+  return box("err", "warn", "登录没有完成", esc(L.errMsg || "上游没有返回可读信息"),
+    cancel + '<button class="btn pri" type="button" data-fix="retry">重新生成链接</button>' +
+    '<button class="btn" type="button" data-fix="back">换一个版本</button>');
+}
+
+function waitHtml(){
+  var title = L.busy ? "正在生成授权链接…" : (L.opened ? "已打开授权页，等你在那边登录" : "等待你在浏览器里完成登录");
+  var dis = L.busy ? " disabled" : "";
+  return '<svg class="ring" viewBox="0 0 64 64" aria-hidden="true"><circle class="tr" cx="32" cy="32" r="28"/>' +
+    '<circle class="pr" id="ringPr" cx="32" cy="32" r="28" stroke-dasharray="176" stroke-dashoffset="' + (L.opened ? RING * (1 - L.left / L.total) : 0) + '"/>' +
+    '<text x="32" y="37" text-anchor="middle" id="ringTxt">' + mmss(Math.max(0, L.left)) + '</text></svg>' +
+    '<div class="wt"><b>' + title + '</b>' +
+    '<p>授权链接 ' + Math.round(L.total / 60) + ' 分钟后失效，只能用一次' +
+    (L.openError ? '。' + esc(L.openError) : '') + '</p>' +
+    '<div class="acts"><button class="btn pri" type="button" id="btnOpen"' + dis + '>在浏览器里打开授权页' + svg("external") + '</button>' +
+    '<button class="btn" type="button" id="btnCopyLink"' + dis + '>复制授权链接</button></div>' +
+    '<p class="manual"><button class="linkbtn" type="button" id="btnManual"' + dis + '>已经登录完，这里没变化？手动检查一次</button></p>' +
+    (L.warn ? '<p class="hintp manual">刚才有一次没连上授权服务（' + esc(L.warn) + '），还在等。</p>' : '') + '</div>';
+}
+
+function doneHtml(){
+  var r = L.result || {}, nk = r.nickname || r.uid || "";
+  var notes = (r.notes && r.notes.length) ? r.notes.join(" · ") : "无";
+  if (L.mode === "add"){
+    return '<div class="donebox"><span class="bigcheck" aria-hidden="true">' + svg("check") + '</span><div><h3>' + esc(nk) + ' 已加入账号池</h3><dl>' +
+      '<dt>版本</dt><dd>' + esc(realmName(r.realm || L.realm)) + '</dd>' +
+      '<dt>凭证</dt><dd>' + (r.overwritten ? "已用新登录替换池里的旧凭证" : "已存到本机，到期由网关自动续") + '</dd>' +
+      '<dt>附带动作</dt><dd>' + esc(notes) + '</dd></dl>' +
+      '<p class="hintp">现在就能承接请求，不用重启网关。</p></div></div>';
+  }
+  return '<div class="donebox"><span class="bigcheck" aria-hidden="true">' + svg("check") + '</span><div><h3>' + esc(nk) + ' 的登录已恢复</h3><dl>' +
+    '<dt>凭证</dt><dd>新的已替换失效的那份</dd>' +
+    '<dt>状态</dt><dd>「登录已失效」标记已清除</dd>' +
+    '<dt>附带动作</dt><dd>' + esc(notes) + '</dd></dl></div></div>';
+}
+
+function tickWait(){
+  var pr = $("#ringPr"), tx = $("#ringTxt");
+  if (pr) pr.setAttribute("stroke-dashoffset", String(RING * (1 - L.left / L.total)));
+  if (tx) tx.textContent = mmss(Math.max(0, L.left));
+}
+
+// pollLogin 轮询后端登录会话：pending 继续等；done 填结果并切到「完成」；error 显示错误。
+// 之前 schedulePoll 引用了这个函数但它不存在——点了「生成授权链接」后界面永远停在等待。
+async function pollLogin(){
+  if (!L.id) return;
+  var seq = L.seq;
+  try {
+    var r = await api("/admin/login/poll?id=" + encodeURIComponent(L.id));
+    if (seq !== L.seq) return;              // 用户中途重开对话框：这次结果作废
+    if (!r || r.status === "pending"){ schedulePoll(1200); return; }
+    if (r.status === "error"){
+      stopWait();
+      L.busy = false; L.err = "upstream"; L.errMsg = r.error || "登录失败";
+      drawDialog(); focusDialog(); announce("登录失败");
+      return;
+    }
+    if (r.status === "done"){
+      stopWait();
+      var a = r.account || {};
+      L.result = {
+        uid: a.uid, nickname: a.nickname, realm: a.realm || L.realm,
+        overwritten: L.mode === "relogin",
+        notes: L.note ? ["备注：" + L.note] : []
+      };
+      L.stage = 3; L.err = ""; L.errMsg = "";
+      drawDialog(); focusDialog();
+      announce((L.result.nickname || L.result.uid) + (L.mode === "add" ? " 已加入账号池" : " 的登录已恢复"));
+      await loadStatus(); render();
+      return;
+    }
+    schedulePoll(1200);
+  } catch (e){
+    if (seq !== L.seq) return;
+    // 网络抖动不算失败：记一条 warn 继续等（与 waitHtml 里的 L.warn 提示对应）
+    L.warn = (e && e.message) || String(e);
+    drawDialog();
+    schedulePoll(2000);
+  }
+}
+
+function schedulePoll(delay){
+  clearTimeout(L.poll);
+  L.poll = setTimeout(pollLogin, delay);
+}
+
+function livePacks(v){ var t = nowSec(); return (v.packs || []).filter(function(p){ return p.a > 0 && p.end > t; }); }
+
+function p2(x){ return (x < 10 ? "0" : "") + x; }
+
+function realmName(r){ return r === "global" ? "国际版 WorkBuddy AI" : "国内版 CodeBuddy"; }
+
+function box(kind, icon, title, body, acts){
+  return '<div class="' + kind + 'box" role="' + (kind === "err" ? "alert" : "status") + '"><h3>' + svg(icon) + esc(title) + '</h3><p>' + body +
+    '</p><div class="acts">' + acts + '</div></div>';
+}
+
+function mmss(s){ return p2(Math.floor(s / 60)) + ":" + p2(s % 60); }
+
 function viewPool(){
   var st = S.status;
   if (!st) return head("账号池", "正在读取账号池…");
@@ -2214,20 +3334,11 @@ function viewPool(){
     if (S.poolFilter === "none") return !o || !o.method;
     return !!(o && o.method === S.poolFilter);
   });
-  var rows = list.map(function(a){
-    return '<tr class="' + (a.disabled || a.manual_disabled || a.cooling ? "dim" : "") + '">' +
-      '<td><b>' + esc(a.nickname || a.uid) + '</b>' +
-        '<div class="hint mono" style="margin:2px 0 0;word-break:break-all">' + esc(a.uid) + '</div></td>' +
-      '<td>' + producerTag(a) + '</td>' +
-      '<td>' + methodTag(a.uid) + realmTags(a) + '</td>' +
-      '<td>' + modelCell(a) + '</td>' +
-      '<td class="num">' + creditCell(a) + '</td>' +
-      '<td class="num">' + expCell(a) + '</td>' +
-      '<td>' + acctState(a) + '</td>' +
-      '<td class="num" title="' + esc(failTitle(a)) + '">' + (a.success_count || 0) + ' / ' + failCell(a) + '</td>' +
-      '<td>' + acctActions(a) + '</td></tr>';
-  }).join("");
-  var html = head("账号池", "池内账号与余额。");
+  var rows = list.map(function(a){ return poolRow(acctView(a)); }).join("");
+  // 头部：标题 + 副标题 + 右侧「添加账号」（flex 一行，不重叠）
+  var html = '<div class="page-head"><div>' + head("账号池", "池内账号与余额。") + '</div>' +
+    '<button class="pri tiny withico" type="button" data-add title="在浏览器里登录一个新账号，登录完成后自动入池">' + svg("plus") + '添加账号</button></div>';
+
   html += '<div class="grid4">' +
     statBox("账号总数", st.total, "路由域 cn " + (cn.total || 0) + " · global " + (gl.total || 0)) +
     statBox("可用", st.healthy, "可立即承接请求") +
@@ -2249,12 +3360,12 @@ function viewPool(){
     '<div class="chips"><span class="hint" style="margin:0 8px 0 0;align-self:center">客户端</span>' + clientHtml + '</div>' +
     (realmHtml ? '<div class="chips"><span class="hint" style="margin:0 8px 0 0;align-self:center">域</span>' + realmHtml + '</div>' : '') +
     '<div class="chips"><span class="hint" style="margin:0 8px 0 0;align-self:center">来源方式</span>' + chipHtml + '</div>' +
-    '<div class="tablewrap"><table class="ptable"><thead><tr><th style="width:20%">账号</th><th style="width:11%">客户端</th><th style="width:9%">来源</th>' +
-    '<th style="width:13%">可用模型</th><th class="num" style="width:11%">积分余额</th>' +
-    '<th style="width:9%">到期</th><th style="width:12%">状态</th>' +
-    '<th class="num" style="width:8%">成功/连败</th>' +
-    '<th style="width:7%">操作</th></tr></thead><tbody>' +
-    (rows || '<tr><td colspan="9"><div class="empty">这个筛选下没有账号</div></td></tr>') + '</tbody></table></div>', cooldownBtn);
+    '<div class="tablewrap"><table class="ptable"><thead><tr><th style="width:260px">账号</th><th style="width:88px">客户端</th>' +
+    '<th style="width:92px">可用模型</th><th class="num" style="width:88px">积分余额</th>' +
+    '<th style="width:80px">到期</th><th style="width:84px">状态</th>' +
+    '<th class="num" style="width:78px">成功/连败</th>' +
+    '<th style="width:118px">操作</th></tr></thead><tbody>' +
+    (rows || '<tr><td colspan="8"><div class="empty">这个筛选下没有账号</div></td></tr>') + '</tbody></table></div>', cooldownBtn);
   return html;
 }
 /* statBox 统计页/运行态的指标卡。key 非空时值与副文本挂 data-live，可局部更新。 */
@@ -2548,14 +3659,14 @@ function chanRowHtml(c, i, statusById){
   var overridden = !!(c.format || c.model_prefix || c.rate_hint || (c.models && c.models.length));
   return '<div class="chan" data-chan-row="' + i + '">' +
     '<div class="chan-head">' +
-      '<input data-ck="name" value="' + esc(c.name || "") + '" placeholder="出口名称，例如 ZCode 专用">' +
+      '<input class="field" data-ck="name" value="' + esc(c.name || "") + '" placeholder="出口名称，例如 ZCode 专用">' +
       '<span class="grow"></span>' +
       '<button class="tiny withico" data-action="chan-del" data-i="' + i + '" ' +
         'title="从草稿移除这个出口（点「保存出口」后生效）">' + svg("trash") + '删除</button>' +
     '</div>' +
     '<div class="chan-grid">' +
-      '<div class="field"><label class="f">id（小写，唯一）</label><input data-ck="id" value="' + esc(c.id || "") + '" placeholder="zcode"></div>' +
-      '<div class="field"><label class="f">监听端口</label><input data-ck="listen" value="' + esc(c.listen || "") + '" placeholder="127.0.0.1:7870"></div>' +
+      '<div class="field"><label class="f">id（小写，唯一）</label><input class="field" data-ck="id" value="' + esc(c.id || "") + '" placeholder="zcode"></div>' +
+      '<div class="field"><label class="f">监听端口</label><input class="field" data-ck="listen" value="' + esc(c.listen || "") + '" placeholder="127.0.0.1:7870"></div>' +
       '<div class="field"><label class="f">服务来源（都不勾 = 全部来源）</label><div class="row" style="gap:6px">' + ptog + '</div></div>' +
     '</div>' +
     '<details class="chan-adv" data-cadv="' + esc(c.id || "") + '"' + ((overridden || chanAdvOpen(c.id)) ? " open" : "") + '>' +
@@ -2563,7 +3674,7 @@ function chanRowHtml(c, i, statusById){
       '<div class="chan-grid">' +
         '<div class="field"><label class="f">输出格式</label><select data-ck="format">' +
           fmtOptions(c.format || "", "继承（" + fmtName(base.format) + "）") + '</select></div>' +
-        '<div class="field"><label class="f">模型前缀（可选）</label><input data-ck="model_prefix" value="' + esc(c.model_prefix || "") + '" placeholder="留空 = 跟随主口"></div>' +
+        '<div class="field"><label class="f">模型前缀（可选）</label><input class="field" data-ck="model_prefix" value="' + esc(c.model_prefix || "") + '" placeholder="留空 = 跟随主口"></div>' +
         '<div class="field"><label class="f">费率后缀</label><select data-ck="rate_hint">' +
           rateOptions(c.rate_hint || "", "继承（" + rateName(base.rate_hint) + "）") + '</select></div>' +
       '</div>' +
@@ -2650,9 +3761,9 @@ function codexCard(){
     '<div class="field"><label class="f">写为默认模型</label>' +
     (ms.length
       ? '<select id="codexModel">' + ms.map(function(m){ return '<option value="' + esc(m) + '"' + (m === curModel ? " selected" : "") + ">" + esc(m) + "</option>"; }).join("") + "</select>"
-      : '<input id="codexModel" value="' + esc(curModel) + '" placeholder="例如 cn:auto">') +
+      : '<input class="field" id="codexModel" value="' + esc(curModel) + '" placeholder="例如 cn:auto">') +
     '<div class="hint">' + (ms.length ? "来自「发布清单」里已勾选的模型。" : "发布清单为空——先去下面勾模型，或手填一个。") + "</div></div>" +
-    '<div class="field"><label class="f">Base URL</label><input id="codexBase" value="' + esc(S.codexDraft && S.codexDraft.base_url !== undefined ? S.codexDraft.base_url : (c.suggested_base_url || "")) + '">' +
+    '<div class="field"><label class="f">Base URL</label><input class="field" id="codexBase" value="' + esc(S.codexDraft && S.codexDraft.base_url !== undefined ? S.codexDraft.base_url : (c.suggested_base_url || "")) + '">' +
     '<div class="hint">主口地址（含 /v1）；也可填某个出口的地址。</div></div>' +
     "</div>";
 
@@ -2745,16 +3856,16 @@ function viewOutput(){
           '<div class="field"><label class="f">输出格式</label><select id="outFormat">' + fmtOpts + '</select></div>' +
           '<div class="field"><div class="labrow"><label class="f">监听端口</label>' +
             '<span class="hint inline">改端口需重启</span></div>' +
-            '<input id="outListen" value="' + esc(o.listen || "") + '" placeholder="127.0.0.1:7864"></div>' +
+            '<input class="field" id="outListen" value="' + esc(o.listen || "") + '" placeholder="127.0.0.1:7864"></div>' +
         '</div>' +
         '<div class="grid2 outgrid2" style="margin-top:13px">' +
-          '<div class="field"><label class="f">模型前缀（可选）</label><input id="outPrefix" value="' + esc(cfg.model_prefix || "") + '" placeholder="例如 wb-"></div>' +
+          '<div class="field"><label class="f">模型前缀（可选）</label><input class="field" id="outPrefix" value="' + esc(cfg.model_prefix || "") + '" placeholder="例如 wb-"></div>' +
           '<div class="field"><label class="f">费率后缀</label><select id="outRate">' + rateOpts + '</select></div>' +
         '</div>' +
         '<div class="field" style="margin-top:13px"><div class="labrow"><label class="f">推理档位</label>' +
           '<span class="hint inline">' + esc(effortModeHint(cfg.effort_mode)) + '</span></div>' +
           '<select id="outEffort">' + effortOptions(cfg.effort_mode) + '</select></div>' +
-        '<div class="outpane-foot"><button class="pri" data-action="save-out">保存设置</button>' +
+        '<div class="outpane-foot"><button class="btn pri" data-action="save-out">保存设置</button>' +
           '<span class="hint" style="margin:0">配置文件：' + esc(o.config_path || "（未记录）") + '</span></div>' +
       '</div>' +
     '</section>' +
@@ -2852,12 +3963,12 @@ function viewOutput(){
       return x && x.servable && Number(x.total) > 0 && !presentProducers[x.producer];
     });
     if (missingSources.length){
-      rows += missingSources.map(function(x){
+      rows.push(missingSources.map(function(x){
         return '<div class="mgroup"><span><b>' + esc(x.name || producerName(x.producer)) +
           '</b> · 模型目录不可用</span><span class="hint" style="margin:0">' +
           fmtInt(x.total) + ' 个账号 · 未拿到上游模型表</span></div>' +
           '<div class="mbody"><div class="empty">这家来源的账号还在号池里，但网关这次没拉到模型目录（常见是凭据失效或网络抖动）。修好后点「立即同步上游」即可恢复。</div></div>';
-      }).join("");
+      }).join(""));
     }
     var prodOpts = ['<option value="all"' + (S.mfProducer === "all" ? " selected" : "") + '>全部来源</option>'];
     order.forEach(function(pk){
@@ -2866,7 +3977,7 @@ function viewOutput(){
     });
     modelBody =
       '<div class="mfilter">' +
-        '<input id="mq" placeholder="搜索模型名 / 别名 / 裸 id" value="' + esc(S.mq) + '">' +
+        '<input class="field" id="mq" placeholder="搜索模型名 / 别名 / 裸 id" value="' + esc(S.mq) + '">' +
         '<select id="mfProducer">' + prodOpts.join("") + '</select>' +
         '<select id="mfRate">' +
           '<option value="all"' + (S.mfRate === "all" ? " selected" : "") + '>全部费率</option>' +
@@ -3132,12 +4243,11 @@ function statsTabDefault(tab){ return tab === "overview" ? "today" : "7d"; }
    不会出现「标题写 7 天、数据其实是今天」这种口径打架。 */
 function statsRangeFor(tab){
   tab = tab || S.tab;
-  var byTab = S.statsRangeByTab || {};
   // 记忆优先；没切过就用该页默认。
   // 刻意不回落 S.statsRange：它是「当前生效值」，用它兜底会让概览一进来
   // 就拿到统计页的 7 天（实测踩过：概览明明写着「近 7 天请求」，
   // 而它本该默认今天）。S.statsRange 由 go() 按本页需要重设，不是配置源。
-  return byTab[tab] || statsTabDefault(tab);
+  return S.statsRange || "7d";   // 全局一个区间，所有页面共用
 }
 function statsRangeSeg(){
   var cur = statsRangeFor();
@@ -3430,7 +4540,7 @@ function viewRuntime(){
 function viewHelp(){
   var html = head("怎么用", "从获取账号到反代出去，一共四步。每一步都能点进去。");
   html += card("四步走完", "",
-    '<ol class="steps">' +
+    '<ol class="hsteps">' +
     '<li><b><span class="link" data-goto="sources">获取源</span></b>：三个页签分别对应「应用内登录态探查」「switch 账本」「导入文件」。账号进的是同一个号池，来源记在台账里。</li>' +
     '<li><b><span class="link" data-goto="pool">账号池</span></b>：核对每个账号的来源、积分、健康；坏的号复活，不想用的号停用。</li>' +
     '<li><b><span class="link" data-goto="output">输出 API</span></b>：选输出格式、写监听端口、可选地设模型前缀和费率后缀，保存。</li>' +
@@ -4718,18 +5828,18 @@ function zcodeCreateForm(z){
     '<div class="hint">写进 ZCode 的 provider_config.json，先自动备份；同 id 重建会覆盖。</div>' +
     '<div class="grid2" style="margin-top:7px">' +
       '<div class="field"><label class="f">供应商名称</label>' +
-        '<input id="zcName" value="' + esc(fm.name || "free2api") + '" placeholder="free2api">' +
+        '<input class="field" id="zcName" value="' + esc(fm.name || "free2api") + '" placeholder="free2api">' +
         '<div class="hint">ZCode 里显示的名字，随便起。</div></div>' +
       '<div class="field"><label class="f">供应商 id</label>' +
-        '<input id="zcId" value="' + esc(fm.provider_id || "") + '" placeholder="留空自动生成">' +
+        '<input class="field" id="zcId" value="' + esc(fm.provider_id || "") + '" placeholder="留空自动生成">' +
         '<div class="hint">小写唯一；撞到别的供应商会被拒绝。</div></div>' +
       '<div class="field"><label class="f">Base URL</label>' +
-        '<input id="zcBase" value="' + esc(fm.base_url !== undefined ? fm.base_url : (z.base_url || "")) + '">' +
+        '<input class="field" id="zcBase" value="' + esc(fm.base_url !== undefined ? fm.base_url : (z.base_url || "")) + '">' +
         '<div class="hint">含 /v1；单独出口就填出口地址。</div></div>' +
       '<div class="field"><label class="f">API 格式</label><select id="zcFmt">' + fmtOpts + '</select>' +
         '<div class="hint">' + esc(fmtNote) + '</div></div>' +
       '<div class="field"><label class="f">密钥</label>' +
-        '<input id="zcKey" value="' + esc(fm.api_key || "free2api-local") + '" placeholder="free2api-local">' +
+        '<input class="field" id="zcKey" value="' + esc(fm.api_key || "free2api-local") + '" placeholder="free2api-local">' +
         '<div class="hint">ZCode 要求非空，任意占位串即可。</div></div>' +
     '</div>' +
     '<div class="field" style="margin-top:9px"><label class="f">选模型（' + picked.length + ' 个）</label>' +
@@ -5094,8 +6204,7 @@ function statsRangeSet(r){
   // 每页各自记住选择：概览默认「今天」（问「现在怎么样」），
   // 统计页默认「近 7 天」（问「这段时间的规律」）。切页时各自恢复，
   // 不互相覆盖——否则在概览选了「今天」，切到统计页又被拽成 7 天。
-  S.statsRangeByTab = S.statsRangeByTab || {};
-  S.statsRangeByTab[S.tab] = r;
+  S.statsRange = r;            // 全局生效值，不再按 tab 分记
   S.statsRange = r;
   // 不清旧数据：series（逐日）跨区间兼容，KPI 数字等新数据回来直接覆盖。
   // 以前这里 S.stats = null 导致切换区间时趋势卡闪空态，用户看到「还没有请求」。
@@ -5278,6 +6387,42 @@ function copyText(t){
 }
 /* ---------- 事件 ---------- */
 async function actOn(t){
+  // 行内菜单项：data-mi 是动作名，data-uid 是账号。执行完关掉菜单。
+  // 「⋯」更多操作按钮：点一下就开/关行内菜单（toggleMenu 自己处理已开的情况）
+  if (t.hasAttribute("data-menu") && !t.hasAttribute("data-action")){
+    toggleMenu(t);
+    return;
+  }
+  if (t.hasAttribute("data-mi") && !t.hasAttribute("data-action")){
+    var miRaw = t.getAttribute("data-mi") || "";
+    var miUid = t.getAttribute("data-uid") || "";
+    if (miRaw) { closeMenu(false); poolMenuAction(miRaw, miUid, t); }
+    return;
+  }
+  // 登录弹窗里的修复按钮：retry 重新生成链接 / back 回第 1 步换版本 / overwrite 覆盖已有账号
+  if (t.hasAttribute("data-fix")){
+    var fx = t.getAttribute("data-fix");
+    if (fx === "retry"){ L.busy = false; beginLogin(); return; }
+    if (fx === "back"){ L.stage = 1; L.err = ""; L.errMsg = ""; drawDialog(); focusDialog(); return; }
+    if (fx === "overwrite"){
+      // 「already in pool」时用户选择替换：用同一个 realm 再开一次，服务端写文件即覆盖
+      L.mode = "relogin"; L.err = ""; beginLogin(); return;
+    }
+    return;
+  }
+  // 任何带 data-close 的按钮（弹窗的「取消」「关闭」「×」）：关掉它所在的 dialog
+  if (t.hasAttribute("data-close")){
+    var dg = t.closest("dialog");
+    // 关登录弹窗时把服务端会话也取消掉（停止等待 + 释放 state）
+    if (dg && dg.id === "dlgLogin" && L.id){
+      try { api("/admin/login/cancel?id=" + encodeURIComponent(L.id), { method: "POST", body: {} }); } catch (e) { /* 关窗失败不阻塞 */ }
+      L.id = ""; stopWait(); L.seq += 1;
+    }
+    if (dg) dg.close();
+    return;
+  }
+  // 「添加账号」：走登录流程加新号
+  if (t.hasAttribute("data-add") && !t.hasAttribute("data-action")){ openAdd(t); return; }
   if (t.hasAttribute("data-copy") && !t.hasAttribute("data-action")){ copyText(t.getAttribute("data-copy")); return; }
   if (t.hasAttribute("data-range") && !t.hasAttribute("data-action")){ return statsRangeSet(t.getAttribute("data-range")); }
   var act = t.getAttribute("data-action");
@@ -5318,6 +6463,12 @@ async function actOn(t){
     }
     if (act === "cand-close"){ S.cand = null; return render(); }
     if (act === "acct") return acctOp(t.getAttribute("data-uid"), t.getAttribute("data-op"));
+    // —— 账号行的三个入口（poolRow 里用的 data-action）——
+    if (act === "pool-credits"){ var cu = t.getAttribute("data-uid"); return openCredits(cu, t); }
+    if (act === "pool-recover"){ var ru = t.getAttribute("data-uid"); return recoverOne(ru, t); }
+    if (act === "pool-relogin"){ var lu = t.getAttribute("data-uid"); return openRelogin(lu, t); }
+    // —— 账号池明细（本地版本移植）：一个按钮里给出余额明细 / 备注 / 重新登录 / 删除 / 查重复 ——
+    if (act === "pool-more") return toggleMenu(t);
     if (act === "save-out") return saveOutput();
     if (act === "codex-preview") return codexPreview();
     if (act === "codex-apply") return codexApply();
@@ -5444,9 +6595,28 @@ document.addEventListener("toggle", function(ev){
     if (uid){ S.growthOpen[uid] = !!t.open; saveGrowthOpen(); }
   }
 }, true);
+// 登录表单提交：用 document 级委托，不依赖 #loginStep1 在脚本执行时是否已解析。
+// 之前直接 $("#loginStep1").addEventListener 会拿到 null（dialog 在 script 之后），
+// 初始化整个崩掉 → 导航和内容都不渲染。
+// 同时阻止原生 submit：否则点「生成授权链接」会真提交表单、页面刷新、跳回概览。
+document.addEventListener("submit", function(ev){
+  var f = ev.target;
+  if (!f || f.id !== "loginStep1") return;
+  ev.preventDefault();
+  if (L.busy) return;
+  var r = document.querySelector('#loginStep1 input[name="realm"]:checked');
+  L.realm = r ? r.value : "cn";
+  var nt = document.querySelector('#loginStep1 input[name="note"]');
+  L.note = nt ? String(nt.value || "").slice(0, 24) : "";
+  beginLogin();
+});
+
 document.addEventListener("click", function(ev){
+    // 点了菜单外面就收起菜单
+    var mm = document.getElementById("menu");
+    if (mm && !mm.hidden && ev.target && ev.target.closest && !ev.target.closest("#menu") && !ev.target.closest("[data-menu]")) closeMenu(false);
     var e = ev.target;
-    var t = (e && e.closest) ? e.closest("[data-goto],[data-srctab],[data-filter],[data-pclient],[data-prealm],[data-action],[data-copy],[data-range]") : null;
+    var t = (e && e.closest) ? e.closest("[data-goto],[data-srctab],[data-filter],[data-pclient],[data-prealm],[data-action],[data-copy],[data-range],[data-mi],[data-menu],[data-add],[data-close],[data-uid],[data-credits],[data-recover],[data-relogin]") : null;
     if (t) actOn(t);
   });
   $("#view").addEventListener("input", function(ev){
@@ -5615,5 +6785,93 @@ document.addEventListener("click", function(ev){
   }
 })();
 </script>
+
+<!-- 账号池子弹窗（余额明细 / 恢复本机登录 / 重新登录 / 删除确认 / 备注 / 查重复）：移植自本地版本 -->
+<dialog id="dlgLogin" aria-labelledby="dlgTitle" aria-describedby="dlgSub">
+  <div class="dlg-h">
+    <p class="eyebrow" id="dlgStep"></p>
+    <h2 id="dlgTitle"></h2>
+    <p id="dlgSub"></p>
+    <button class="icbtn ghost dlg-x" type="button" data-close data-ico="x" aria-label="关闭"></button>
+  </div>
+  <div class="dlg-b">
+    <form id="loginStep1" novalidate>
+      <fieldset class="rcards">
+        <legend>账号属于哪个版本</legend>
+        <label class="rcard"><input type="radio" name="realm" value="cn"><span class="rd" aria-hidden="true"></span><span><b>国内版</b><span>用国内版 CodeBuddy / WorkBuddy 的账号登录（codebuddy.cn）</span></span></label>
+        <label class="rcard"><input type="radio" name="realm" value="global"><span class="rd" aria-hidden="true"></span><span><b>国际版</b><span>用国际版 WorkBuddy AI 的账号登录（workbuddy.ai）</span></span></label>
+      </fieldset>
+      <p class="hintp">按账号注册的版本选。选错了授权页也能打开，但登录不会生效。</p>
+      <div class="fgrp"><label for="noteInput">备注（可选，最多 24 个字）</label><input class="field" id="noteInput" type="text" maxlength="24" placeholder="例如：主号、小号 2" autocomplete="off"></div>
+    </form>
+    <div id="loginStep2" hidden>
+      <div class="who" id="who" hidden></div>
+      <ol class="steps" id="loginSteps"></ol>
+      <div class="wait" id="waitPanel"></div>
+      <div id="errPanel" hidden></div>
+    </div>
+    <div id="loginStep3" hidden></div>
+    <p class="sr" id="dlgLive" role="status" aria-live="polite"></p>
+  </div>
+  <div class="dlg-f" id="dlgFoot"></div>
+</dialog>
+
+<dialog id="dlgDelete" class="narrow" aria-labelledby="delTitle" aria-describedby="delBody">
+  <div class="dlg-h"><h2 id="delTitle">删除这个账号？</h2></div>
+  <div class="dlg-b">
+    <p class="bodyp" id="delBody"></p>
+    <p class="hintp">删除后随时可以重新登录，或者从「获取源」再导入一次。</p>
+  </div>
+  <div class="dlg-f"><button class="btn" type="button" data-close>取消</button><button class="btn dangerb" type="button" id="delOk">删除账号</button></div>
+</dialog>
+
+<dialog id="dlgNote" class="narrow" aria-labelledby="noteTitle">
+  <form id="noteForm">
+    <div class="dlg-h"><h2 id="noteTitle">编辑备注</h2><p id="noteWho"></p></div>
+    <div class="dlg-b">
+      <div class="fgrp first"><label for="noteEdit">备注</label><input class="field" id="noteEdit" type="text" maxlength="24" autocomplete="off" aria-describedby="noteHint"><p class="hintp" id="noteHint">只存在本机，用来帮你区分账号，不影响登录。</p></div>
+    </div>
+    <div class="dlg-f"><button class="btn" type="button" data-close>取消</button><button class="btn pri" type="submit">保存</button></div>
+  </form>
+</dialog>
+
+<dialog id="dlgCredits" class="wide" aria-labelledby="credTitle" aria-describedby="credSub">
+  <div class="dlg-h">
+    <p class="eyebrow">积分明细</p>
+    <h2 id="credTitle"></h2>
+    <p id="credSub"></p>
+    <button class="icbtn ghost dlg-x" type="button" data-close data-ico="x" aria-label="关闭"></button>
+  </div>
+  <div class="dlg-b" id="credBody"></div>
+  <div class="dlg-f">
+    <button class="btn" type="button" data-close>关闭</button>
+    <button class="btn pri" type="button" id="credRefresh">刷新余额</button>
+  </div>
+</dialog>
+
+<dialog id="dlgRecover" class="wide" aria-labelledby="recTitle" aria-describedby="recSub">
+  <div class="dlg-h">
+    <p class="eyebrow">找回失效账号</p>
+    <h2 id="recTitle">从本机登录态找回</h2>
+    <p id="recSub">扫一遍本机各客户端自己的登录态，按 UID 对回登录已失效的账号</p>
+    <button class="icbtn ghost dlg-x" type="button" data-close data-ico="x" aria-label="关闭"></button>
+  </div>
+  <div class="dlg-b" id="recBody"></div>
+  <div class="dlg-f" id="recFoot"></div>
+</dialog>
+
+<dialog id="dlgDups" class="wide" aria-labelledby="dupTitle" aria-describedby="dupSub">
+  <div class="dlg-h">
+    <p class="eyebrow">重复账号</p>
+    <h2 id="dupTitle"></h2>
+    <p id="dupSub">同一个 UID 在本机多个地方都有登录态时，号池只留一行。被合并的来源记在这里。</p>
+    <button class="icbtn ghost dlg-x" type="button" data-close data-ico="x" aria-label="关闭"></button>
+  </div>
+  <div class="dlg-b" id="dupBody"></div>
+  <div class="dlg-f"><button class="btn pri" type="button" data-close>知道了</button></div>
+</dialog>
+
+<!-- 行内菜单：账号操作下拉（由 openMenu/placeMenu 定位，closeMenu 清空） -->
+<div id="menu" role="menu" hidden></div>
 </body>
 </html>

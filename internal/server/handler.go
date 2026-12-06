@@ -215,6 +215,15 @@ func NewHandler(cfg Config) *Handler {
 		h.mux.HandleFunc("POST /admin/accounts/{uid}/disable", h.withAuth(h.adminAccountDisable))
 		h.mux.HandleFunc("POST /admin/accounts/{uid}/enable", h.withAuth(h.adminAccountEnable))
 		h.mux.HandleFunc("POST /admin/accounts/{uid}/revive", h.withAuth(h.adminAccountRevive))
+		// 手动刷新凭证：不必等到临近过期，强制向上游换一次 access_token。
+		h.mux.HandleFunc("POST /admin/accounts/{uid}/refresh", h.withAuth(h.adminAccountRefresh))
+		// 浏览器登录（添加账号 / 重新登录）：start 建会话拿授权 URL，poll 轮询直到完成。
+		// 恢复本机登录态：GET 列出可找回的号，POST 用本机那份覆盖池里的失效凭证。
+		h.mux.HandleFunc("GET /admin/recover", h.withLocalOrAuth(h.adminRecover))
+		h.mux.HandleFunc("POST /admin/recover", h.withLocalOrAuth(h.adminRecoverImport))
+		h.mux.HandleFunc("POST /admin/login/start", h.withLocalOrAuth(h.adminLoginStart))
+		h.mux.HandleFunc("GET /admin/login/poll", h.withLocalOrAuth(h.adminLoginPoll))
+		h.mux.HandleFunc("POST /admin/login/cancel", h.withLocalOrAuth(h.adminLoginCancel))
 		// 运行态复位（清冷却 + 清失败计数）：全池 / 点名 / 按生产者。不清 disabled 位。
 		h.mux.HandleFunc("POST /admin/accounts/reset", h.withAuth(h.adminAccountsReset))
 		// 池级死模型负缓存（modeldead.go）：GET 看标记全量，DELETE 手动清除（误杀兜底）。
