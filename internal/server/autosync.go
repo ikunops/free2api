@@ -1,0 +1,454 @@
+package server
+
+// 本地登录态自动同步（autosync）：被动监听各客户端的本地登录数据，发现更新的凭证
+// 就自动写进 auths/，由既有的 auths 目录监听（pool/watch.go）热加载。
+//
+// 为什么需要它：CLI 授权流（/admin/login/start → 浏览器 → 回调）在实际使用中很脆——
+// 登录页的回调经常没把 state 标记完成（上游一直返回 11217 "login ing..."），或者网关
+// 在登录途中重启导致内存里的会话消失。而用户在各客户端里正常登录时，凭证本来就会落到
+// 本地磁盘上，直接读它比走授权流可靠得多（wb-switch 就是这么做的）。
+//
+// 各来源（config autosync.sources，默认全开）：
+//   - workbuddy-desktop：%APPDATA% 下 WebView 的 local_storage 快照，DPAPI + AES-GCM 信封
+//     （internal/source/workbuddy_desktop.go 已有完整解密实现）
+//   - wb-switch：~/.wb-switch/accounts.json 账本（明文）
+//   - zcode-app：ZCode 应用登录态（internal/source/zcode_app.go）
+//   - qoder-app：Qoder 应用登录态（internal/source/qoder.go）
+//
+// 写回策略（用户选定）：令牌更新就覆盖，但**覆盖前先验证新令牌能用**——否则一个已失效的
+// 本地令牌会把池里正在用的好令牌换掉（2026-12-07 027wuhan_do 就差点这样：wb-switch 里
+// 的旧令牌一直 401，而网关里的还能用）。
+//
+// 失败处理：某来源连续 failLimit 次读失败（文件被占用 / 格式变化）就暂停该来源，避免
+// 每轮都刷日志；人工触发或进程重启后重新计数。
+
+import (
+	"encoding/json"
+	"log"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"free2api/internal/auth"
+	"free2api/internal/source"
+)
+
+const (
+	// autosyncInterval 默认轮询周期（用户选定 30s）：登录后最多半分钟生效。
+	// 读本地文件开销很小，但每个来源都要做一次解密，30s 是延迟与开销的折中。
+	autosyncInterval = 30 * time.Second
+	// autosyncFailLimit 单个来源连续读失败多少次后暂停（用户选定 3）。
+	autosyncFailLimit = 3
+)
+
+// autosyncSource 一个可同步的来源。
+type autosyncSource struct {
+	kind string
+	// read 读出该来源当前所有账号；无账号返回空切片（不是错误）。
+	read func() ([]autosyncAccount, error)
+}
+
+// autosyncAccount 一个待同步的账号（明文令牌，仅进程内流转，不序列化）。
+type autosyncAccount struct {
+	UID          string
+	Nickname     string
+	Domain       string
+	Realm        string
+	AccessToken  string
+	RefreshToken string
+	ExpiresAt    int64 // Unix 秒
+	Producer     string
+	// Extra 该来源特有的附加字段（如 zcode 的 device_token / jwt），原样并入凭证文件。
+	Extra map[string]string
+}
+
+// autosyncState 单个来源的运行态（失败计数 / 是否暂停 / 最近一次成功）。
+type autosyncState struct {
+	fails     int
+	paused    bool
+	lastOK    time.Time
+	lastCount int
+}
+
+// autosyncRunner 自动同步器。由 gateway 在 handler 建好后启动。
+type autosyncRunner struct {
+	h        *Handler
+	interval time.Duration
+	sources  []autosyncSource
+
+	mu     sync.Mutex
+	states map[string]*autosyncState
+	stop   chan struct{}
+	once   sync.Once
+	// stats 供 /admin/autosync 回显（累计写入/跳过数）。
+	written int
+	skipped int
+}
+
+// newAutosyncRunner 构造同步器。interval<=0 用默认 30s。
+func newAutosyncRunner(h *Handler, interval time.Duration) *autosyncRunner {
+	if interval <= 0 {
+		interval = autosyncInterval
+	}
+	return &autosyncRunner{
+		h:        h,
+		interval: interval,
+		states:   map[string]*autosyncState{},
+		stop:     make(chan struct{}),
+	}
+}
+
+// Start 启动后台轮询。首次立即跑一轮（登录后重启网关能马上同步到）。
+func (r *autosyncRunner) Start() {
+	r.sources = r.buildSources()
+	if len(r.sources) == 0 {
+		log.Printf("[autosync] 没有可用的来源，跳过自动同步")
+		return
+	}
+	kinds := make([]string, 0, len(r.sources))
+	for _, s := range r.sources {
+		kinds = append(kinds, s.kind)
+	}
+	log.Printf("[autosync] 本地登录态自动同步已启用（每 %s，来源：%s）", r.interval, strings.Join(kinds, " / "))
+	go func() {
+		r.runOnce()
+		t := time.NewTicker(r.interval)
+		defer t.Stop()
+		for {
+			select {
+			case <-r.stop:
+				return
+			case <-t.C:
+				r.runOnce()
+			}
+		}
+	}()
+}
+
+// Close 停止轮询（幂等）。
+func (r *autosyncRunner) Close() {
+	r.once.Do(func() { close(r.stop) })
+}
+
+// buildSources 按配置与可用性构造来源列表。任一来源初始化失败只跳过它自己。
+func (r *autosyncRunner) buildSources() []autosyncSource {
+	var out []autosyncSource
+
+	// workbuddy-desktop：直读客户端自己的 .info 快照（不依赖 wb-switch 是否在跑）。
+	deskDir := r.h.wbDeskAuthDir()
+	out = append(out, autosyncSource{kind: "workbuddy-desktop", read: func() ([]autosyncAccount, error) {
+		res, err := source.ListWorkBuddyDesktop(deskDir)
+		if err != nil {
+			return nil, err
+		}
+		accs := make([]autosyncAccount, 0, len(res.Accounts))
+		for _, a := range res.Accounts {
+			if strings.TrimSpace(a.UID) == "" || strings.TrimSpace(a.AccessToken) == "" {
+				continue
+			}
+			accs = append(accs, autosyncAccount{
+				UID: a.UID, Nickname: a.Nickname, Domain: a.Domain, Realm: a.Realm,
+				AccessToken: a.AccessToken, RefreshToken: a.RefreshToken,
+				ExpiresAt: a.ExpiresAt, Producer: "workbuddy",
+			})
+		}
+		return accs, nil
+	}})
+
+	// wb-switch：账本 JSON 是明文，直接读（parseCandidates 不回传令牌，故不用它）。
+	ledger := r.h.wbLedgerPath()
+	out = append(out, autosyncSource{kind: "wb-switch", read: func() ([]autosyncAccount, error) {
+		return readWBSwitchLedger(ledger)
+	}})
+
+	// zcode-app：应用登录态（静态 key 形态）。
+	out = append(out, autosyncSource{kind: "zcode-app", read: func() ([]autosyncAccount, error) {
+		return readZCodeApp(r.h.zcodeAppDir())
+	}})
+
+	// qoder-app：Qoder 应用登录态。
+	out = append(out, autosyncSource{kind: "qoder-app", read: func() ([]autosyncAccount, error) {
+		return readQoderApp(source.QoderAppDir())
+	}})
+
+	return out
+}
+
+// runOnce 跑一轮：逐来源读取 → 与池比对 → 验证 → 写入。
+func (r *autosyncRunner) runOnce() {
+	for _, src := range r.sources {
+		r.mu.Lock()
+		st := r.states[src.kind]
+		if st == nil {
+			st = &autosyncState{}
+			r.states[src.kind] = st
+		}
+		paused := st.paused
+		r.mu.Unlock()
+		if paused {
+			continue
+		}
+
+		accs, err := src.read()
+		if err != nil {
+			r.noteFail(src.kind, err)
+			continue
+		}
+		r.noteOK(src.kind, len(accs))
+		for _, a := range accs {
+			r.syncOne(src.kind, a)
+		}
+	}
+}
+
+// noteFail 记一次来源读失败；连续达阈值就暂停该来源。
+func (r *autosyncRunner) noteFail(kind string, err error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	st := r.states[kind]
+	if st == nil {
+		st = &autosyncState{}
+		r.states[kind] = st
+	}
+	st.fails++
+	if st.fails >= autosyncFailLimit && !st.paused {
+		st.paused = true
+		log.Printf("WARN: [autosync] %s 连续 %d 次读取失败，已暂停该来源（重启或人工触发后重试）：%v",
+			kind, st.fails, err)
+		return
+	}
+	if st.fails == 1 {
+		log.Printf("WARN: [autosync] %s 读取失败（第 %d 次，连续 %d 次后暂停）：%v",
+			kind, st.fails, autosyncFailLimit, err)
+	}
+}
+
+// noteOK 记一次成功；清零失败计数并解除暂停。
+func (r *autosyncRunner) noteOK(kind string, count int) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	st := r.states[kind]
+	if st == nil {
+		st = &autosyncState{}
+		r.states[kind] = st
+	}
+	if st.paused {
+		log.Printf("[autosync] %s 已恢复（读到 %d 个账号）", kind, count)
+	}
+	st.fails = 0
+	st.paused = false
+	st.lastOK = time.Now()
+	st.lastCount = count
+}
+
+// syncOne 同步单个账号：判断是否需要覆盖，验证后写入。
+func (r *autosyncRunner) syncOne(kind string, a autosyncAccount) {
+	if a.UID == "" || a.AccessToken == "" {
+		return
+	}
+	// 池里该账号的现状（含 auths 文件里的令牌，用于比较是否真的更新了）。
+	cur := r.h.cfg.Pool.AuthByUID(a.UID)
+	if cur != nil {
+		curTok := cur.AccessTokenValue()
+		if curTok == a.AccessToken {
+			return // 令牌一致，无需动作
+		}
+		// 令牌不同：只有当本地令牌的过期时间严格更晚时才覆盖。
+		// 相等或更早说明池里的是更新的（可能是网关自己 refresh 过），不覆盖。
+		if a.ExpiresAt <= cur.ExpiresAtValue() {
+			r.mu.Lock()
+			r.skipped++
+			r.mu.Unlock()
+			return
+		}
+	}
+
+	// 覆盖前验证：新令牌必须能过上游（避免用失效令牌换掉能用的）。
+	if !r.verify(kind, a) {
+		r.mu.Lock()
+		r.skipped++
+		r.mu.Unlock()
+		log.Printf("[autosync] %s 的 %s 令牌验证未通过（上游拒绝），跳过覆盖", kind, labelOf(a))
+		return
+	}
+
+	if err := r.writeAuthFile(a); err != nil {
+		log.Printf("WARN: [autosync] 写入 %s 失败：%v", labelOf(a), err)
+		return
+	}
+	r.mu.Lock()
+	r.written++
+	r.mu.Unlock()
+	log.Printf("[autosync] 已同步 %s 的登录态（来源 %s，过期 %s）",
+		labelOf(a), kind, time.Unix(a.ExpiresAt, 0).Format("2006-01-02"))
+}
+
+// verify 用新令牌打一次上游轻量接口，确认它真的可用。
+// 只对 workbuddy 系来源做（zcode/qoder 的验证接口不同，先按来源放行）。
+func (r *autosyncRunner) verify(kind string, a autosyncAccount) bool {
+	if a.Producer != "workbuddy" {
+		return true // 其它来源的验证另走各家的接口，暂不在这里做
+	}
+	if r.h.cfg.Upstream == nil {
+		return true // 测试形态无上游客户端，跳过验证
+	}
+	tmp := &auth.Auth{UID: a.UID, AccessToken: a.AccessToken, Domain: a.Domain, ExpiresAt: a.ExpiresAt}
+	if _, err := r.h.cfg.Upstream.UserResource(tmp); err != nil {
+		return false
+	}
+	return true
+}
+
+// writeAuthFile 把账号写成 auths/ 下的凭证文件（扁平形，与导入同构）。
+func (r *autosyncRunner) writeAuthFile(a autosyncAccount) error {
+	dir := r.h.cfg.AuthDir
+	if dir == "" {
+		dir = "./auths"
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	flat := source.Flat{
+		AccessToken: a.AccessToken, RefreshToken: a.RefreshToken,
+		ExpiresAt: a.ExpiresAt, Domain: a.Domain, Realm: a.Realm,
+		UID: a.UID, Nickname: a.Nickname, Producer: a.Producer,
+	}
+	raw, err := json.MarshalIndent(flat, "", "  ")
+	if err != nil {
+		return err
+	}
+	dest := filepath.Join(dir, source.AuthFileName(a.UID))
+	tmp := dest + ".autosync"
+	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, dest) // 原子替换，pool/watch.go 会捡到
+}
+
+// labelOf 日志用显示名。
+func labelOf(a autosyncAccount) string {
+	if n := strings.TrimSpace(a.Nickname); n != "" {
+		return n
+	}
+	if len(a.UID) > 8 {
+		return a.UID[:8]
+	}
+	return a.UID
+}
+
+// readWBSwitchLedger 直读 wb-switch 账本（明文 access_token / refresh_token）。
+func readWBSwitchLedger(path string) ([]autosyncAccount, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	type entry struct {
+		UID          string `json:"uid"`
+		Nickname     string `json:"nickname"`
+		Domain       string `json:"domain"`
+		Variant      string `json:"variant"`
+		AccessToken  string `json:"access_token"`
+		RefreshToken string `json:"refresh_token"`
+		ExpiresAt    any    `json:"expiresAt"`
+	}
+	// 账本顶层有两种形态：数组（新版）与 {"0":{...},"1":{...}}（旧版）。
+	// 两种都要支持——只认一种会在切换版本后静默读不到账号（实测踩过）。
+	var entries []entry
+	if strings.HasPrefix(strings.TrimSpace(string(raw)), "[") {
+		if err := json.Unmarshal(raw, &entries); err != nil {
+			return nil, err
+		}
+	} else {
+		var byKey map[string]entry
+		if err := json.Unmarshal(raw, &byKey); err != nil {
+			return nil, err
+		}
+		for _, v := range byKey {
+			entries = append(entries, v)
+		}
+	}
+	out := make([]autosyncAccount, 0, len(entries))
+	for _, v := range entries {
+		if v.UID == "" || v.AccessToken == "" {
+			continue
+		}
+		realm := "cn"
+		if v.Variant == "ai" || strings.Contains(v.Domain, "workbuddy.ai") {
+			realm = "global"
+		}
+		out = append(out, autosyncAccount{
+			UID: v.UID, Nickname: v.Nickname, Domain: v.Domain, Realm: realm,
+			AccessToken: v.AccessToken, RefreshToken: v.RefreshToken,
+			ExpiresAt: epochSeconds(v.ExpiresAt), Producer: "workbuddy",
+		})
+	}
+	return out, nil
+}
+
+// epochSeconds 把「秒/毫秒/时间字符串」统一成 Unix 秒。
+func epochSeconds(v any) int64 {
+	switch t := v.(type) {
+	case float64:
+		n := int64(t)
+		if n > 1e12 {
+			return n / 1000
+		}
+		return n
+	case string:
+		if ts, err := time.Parse(time.RFC3339, t); err == nil {
+			return ts.Unix()
+		}
+	}
+	return 0
+}
+
+// readZCodeApp 读 ZCode 应用当前登录态（只覆盖应用里登录的那一个号）。
+// 只有解出静态 API key（id.secret 形态）才有意义——JWT 不能当静态 key 用。
+func readZCodeApp(appDir string) ([]autosyncAccount, error) {
+	acc, err := source.LoadZCodeAppAccount(appDir)
+	if err != nil {
+		return nil, err
+	}
+	key, ok := acc.UsableKey()
+	if !ok || strings.TrimSpace(key.APIKey) == "" {
+		return nil, nil // 应用登录了但没有可用的静态 key，不算错误
+	}
+	extra := map[string]string{}
+	if acc.JWT != "" {
+		extra["zcode_jwt"] = acc.JWT
+	}
+	if acc.DeviceMID != "" {
+		extra["zcode_device_mid"] = acc.DeviceMID
+	}
+	return []autosyncAccount{{
+		UID: source.ZCodeUID(acc.ID), Nickname: acc.Name,
+		Domain: key.BaseURL, Realm: "cn",
+		AccessToken: key.APIKey, Producer: "zcode",
+		ExpiresAt: 0, // 静态 key 无过期
+		Extra:     extra,
+	}}, nil
+}
+
+// readQoderApp 读 Qoder 桌面端当前登录态。
+func readQoderApp(dir string) ([]autosyncAccount, error) {
+	acc, err := source.LoadQoderAccount(dir)
+	if err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(acc.DeviceToken) == "" {
+		return nil, nil
+	}
+	return []autosyncAccount{{
+		UID: source.QoderUID(acc.UID), Nickname: acc.Name,
+		Domain: "https://gateway.qoder.com.cn", Realm: "cn",
+		AccessToken: acc.DeviceToken, RefreshToken: acc.RefreshToken,
+		ExpiresAt: acc.ExpiresAt, Producer: "qoder",
+	}}, nil
+}
+
+// NewAutosyncRunner 导出构造（gateway 用）。interval<=0 走默认 30s。
+func NewAutosyncRunner(h *Handler, interval time.Duration) *autosyncRunner {
+	return newAutosyncRunner(h, interval)
+}

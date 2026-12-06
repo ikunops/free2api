@@ -379,6 +379,12 @@ func Start(opts Options) (*Instance, error) {
 	// features.model_catalog_refresh（默认 30m）周期重打，自动同步上游模型上下架。
 	go h.WarmCatalog()
 	go h.RefreshCatalogLoop(ctx, cfg.ModelCatalogRefreshDur)
+	// 本地登录态自动同步：被动监听 WorkBuddy 桌面端 / wb-switch 账本 / ZCode / Qoder
+	// 的本地登录数据，发现更新的凭证就验证后写进 auths/（由上面的 auths 监听热加载）。
+	// 不走 CLI 授权流——那条路的回调经常不落（上游长期返回 11217 login ing...）。
+	autoSync := server.NewAutosyncRunner(h, 0)
+	autoSync.Start()
+	cleanups.add(autoSync.Close)
 	// 输出配置一变（PUT /admin/output，含 channels 增删改）就调和一次监听器，幂等。
 	outputStore.OnChange(runner.Reconcile)
 	runner.Reconcile(outputStore.Get())
