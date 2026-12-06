@@ -508,6 +508,10 @@ func (h *Handler) resolveModel(model string) (realm, bare string) {
 // 唯一的例外：这个口只服务一家（多出口，ProducerAllow 只有一个来源）时，歧义按这家
 // 落地——客户端连的就是「ZCode 专用口」，它写裸名 glm-4.6 不可能是想打 WorkBuddy。
 // 那种情况下再回 workbuddy 等于把这个口废掉（请求必被出口范围检查挡下）。
+//
+// 推断只对 CN 域生效：global 域（国际版 wba）的号池里只有 workbuddy 一家，不存在归属
+// 歧义，而上面的判据查的是各家的 CN 目录、不带 realm，对 global 请求只会判错（见函数内
+// 注释）。
 func (h *Handler) resolveRoute(model string) (realm, producer, bare string) {
 	// 先剥 realm/producer 前缀，**但先不剥费率后缀**——上游模型名自身就可能以 "-free"
 	// 结尾（opencode 免费层：mimo-v2.6-flash-free 等），无条件剥会改成不存在的名字。
@@ -517,6 +521,15 @@ func (h *Handler) resolveRoute(model string) (realm, producer, bare string) {
 		bare = strings.TrimPrefix(bare, prefix)
 	}
 	bare = h.reconcileRateSuffix(bare, realm, producer)
+	if producer == "" && realm == "global" {
+		// global 域（国际版 wba）的号池里只有 workbuddy 一家，不做跨家推断：modelOwnerEx
+		// 查的是各家的 CN 目录、不带 realm——国际版独有的型号（gpt-6.2-sol / gemini-4-* /
+		// kimi-k3 …）在 CN workbuddy 目录里没有，却可能恰好在 opencode 目录里，于是被判成
+		// opencode；而 opencode 在 global 域没有号，选号恒为空：不打上游直接 503「账号
+		// 暂时不可用」，死标记也落到错误的来源上、永远收敛不了（2026-12-06 生产实测）。
+		// 显式写了 producer 前缀的请求不走这里，照旧尊重。
+		return realm, "", bare
+	}
 	if producer == "" {
 		if owner, ambiguous := h.modelOwnerEx(bare); owner != "" {
 			producer = owner
@@ -2170,7 +2183,10 @@ func (h *Handler) chatEndpoint(w http.ResponseWriter, r *http.Request, proto cha
 			// workbuddy 模型上会拿智谱凭据打 codebuddy 上游，属静默跨家错路由。
 			if acct == nil || (realm != "" && acct.Realm() != realm) ||
 				(producer != "" && acct.Producer() != producer) {
-				// 粘性号在当前模型不可用（冷却/占满/该模型被 6004 限额）或 realm 不符 → 解绑。
+				// 粘性号在当前模型不可用（冷却/占满/该模型被 6004 限额）或 realm/来源不符
+				// → 解绑，并且**当次就弃用它**。只解绑不置空的话，这一轮仍会拿不符的号发
+				// 请求（凭据与模型不同域/不同家，属静默错路由），要到下一轮才换号。
+				acct = nil
 				unbindSticky()
 			} else if h.cfg.Pool.ExpiringPreferredElsewhere(stickyUID, bareModel, realm, producer, freeModel) {
 				// 绑定号自身无快过期积分，而池中存在同来源、该模型可用且带快过期积分的号：
