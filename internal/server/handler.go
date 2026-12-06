@@ -172,6 +172,13 @@ type Handler struct {
 	modelDead *modelDeadList
 }
 
+// creditsPrewarmDelay：启动后多久在后台预热一次余额。生产固定 3s（让监听先就绪）。
+// 单独抽成变量是为了测试：用例里的假上游按「只有当前用例在调用」写计数（裸 map，不加锁），
+// 而预热会给池里每个账号各起一个 goroutine 打上游——用例早已跑完，这些 goroutine 才并发
+// 写进同一个 map，偶发 fatal error: concurrent map writes（不可恢复，整个包的结果一起作废）。
+// 测试把它推到不会触发（见 prewarm_test.go）。
+var creditsPrewarmDelay = 3 * time.Second
+
 // NewHandler 构建 handler。
 func NewHandler(cfg Config) *Handler {
 	if cfg.MaxRotate <= 0 {
@@ -292,10 +299,10 @@ func NewHandler(cfg Config) *Handler {
 	h.mux.HandleFunc("GET /healthz", h.healthz)
 	// 启动预热一次余额：ZCode 的 credits 只能从 /admin/credits 链路读到（套餐
 	// token 不在反代凭据里），不预热则重启后池里恒 0，硬冷却永远解不开。
-	// 延迟 3s 让监听先就绪；失败只影响本轮，页面刷新会再触发。
+	// 延迟 creditsPrewarmDelay 让监听先就绪；失败只影响本轮，页面刷新会再触发。
 	go func() {
 		defer func() { _ = recover() }()
-		time.Sleep(3 * time.Second)
+		time.Sleep(creditsPrewarmDelay)
 		h.creditsSnapshot(true)
 	}()
 	return h
