@@ -23,6 +23,7 @@ package server
 // 每轮都刷日志；人工触发或进程重启后重新计数。
 
 import (
+	"context"
 	"encoding/json"
 	"log"
 	"os"
@@ -33,6 +34,7 @@ import (
 
 	"free2api/internal/auth"
 	"free2api/internal/source"
+	"free2api/internal/upstream"
 )
 
 const (
@@ -285,8 +287,15 @@ func (r *autosyncRunner) syncOne(kind string, a autosyncAccount) {
 		labelOf(a), kind, time.Unix(a.ExpiresAt, 0).Format("2006-01-02"))
 }
 
-// verify 用新令牌打一次上游轻量接口，确认它真的可用。
-// 只对 workbuddy 系来源做（zcode/qoder 的验证接口不同，先按来源放行）。
+// verify 用新令牌确认它真的可用：先 billing（便宜），再**真实聊天探测**（决定性）。
+//
+// 为什么必须验聊天：2026-12-07 实测 027wuhan_do 的 desktop 快照令牌能过 billing
+// （UserResource 200），但打 /v2/chat/completions 返回 403 code 11140「账号存在
+// 异常行为」——只看 billing 会把这种「能查余额但不能聊天」的令牌判成可用，覆盖掉
+// 池里真正能用的那把。这正是「更新就覆盖」策略下最危险的误判。
+//
+// 聊天探测用极小请求（max_tokens=1）且只关心「是否被上游拒绝」：能拿到任何 SSE
+// 帧或 2xx 即视为通过；401/403/11140 这类鉴权/风控拒绝才判失败。
 func (r *autosyncRunner) verify(kind string, a autosyncAccount) bool {
 	if a.Producer != "workbuddy" {
 		return true // 其它来源的验证另走各家的接口，暂不在这里做
@@ -295,9 +304,41 @@ func (r *autosyncRunner) verify(kind string, a autosyncAccount) bool {
 		return true // 测试形态无上游客户端，跳过验证
 	}
 	tmp := &auth.Auth{UID: a.UID, AccessToken: a.AccessToken, Domain: a.Domain, ExpiresAt: a.ExpiresAt}
+	// 第一关：余额接口（便宜、无副作用）。失败直接否决。
 	if _, err := r.h.cfg.Upstream.UserResource(tmp); err != nil {
 		return false
 	}
+	// 第二关：真实聊天探测（决定性）。只发 1 个 token，请求体最小。
+	return r.probeChat(tmp)
+}
+
+// probeChat 用该账号发一次极小聊天请求，判断上游是否接受。
+// 返回 false 仅当出现「鉴权/风控类拒绝」；网络抖动等不确定情况按通过处理
+// （宁可放过一次可疑覆盖，也不要在网络不好时把同步完全停掉）。
+func (r *autosyncRunner) probeChat(a *auth.Auth) bool {
+	if r.h.cfg.Upstream == nil {
+		return true
+	}
+	body := []byte(`{"model":"glm-5.3-flash","messages":[{"role":"user","content":"hi"}],"stream":true,"max_tokens":1}`)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	rc, status, respBody, err := r.h.cfg.Upstream.ChatStreamContext(ctx, a, body, "", upstream.ChatMeta{})
+	if rc != nil {
+		_ = rc.Close()
+	}
+	// 上游明确拒绝：401/403 或带 11140/12153 等业务码 → 令牌不可用。
+	// err 与 respBody 都要看：ChatStreamContext 对非 2xx 会把上游 body 包进 err
+	// （*upstream.Error），只查 respBody 会漏判——实测踩过（403/11140 被判成通过）。
+	hay := strings.ToLower(string(respBody))
+	if err != nil {
+		hay += " " + strings.ToLower(err.Error())
+	}
+	if strings.Contains(hay, "11140") || strings.Contains(hay, "12153") ||
+		strings.Contains(hay, "request illegal") || strings.Contains(hay, "restrict") ||
+		status == 401 || status == 403 {
+		return false
+	}
+	// 传输层错误（连不上 / 超时）：无法判定令牌好坏，按通过处理（不因网络问题阻断同步）。
 	return true
 }
 

@@ -195,3 +195,42 @@ func TestReadWBSwitchLedgerArrayShape(t *testing.T) {
 		t.Fatalf("账号数=%d want 2", len(accs))
 	}
 }
+
+// TestAutosyncRejectsTokenThatOnlyPassesBilling 回归 2026-12-07 的实测：
+// 某令牌能过 billing（UserResource 200）但打聊天被 11140 拒绝。只验 billing 的
+// 旧实现会判它可用并覆盖掉池里真正能用的令牌——必须两关都过才算可用。
+func TestAutosyncRejectsTokenThatOnlyPassesBilling(t *testing.T) {
+	dir := t.TempDir()
+	old := &auth.Auth{UID: "u1", AccessToken: "good-token", Domain: "www.workbuddy.ai", ExpiresAt: 1000000000}
+	p := testPoolWith(old)
+	// billing 对所有令牌 200；聊天只对 good-token 放行，其余回 11140。
+	up := &upstream.Client{
+		HTTP: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if strings.Contains(r.URL.Path, "chat") {
+				if r.Header.Get("Authorization") == "Bearer good-token" {
+					return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": []string{"text/event-stream"}},
+						Body: io.NopCloser(strings.NewReader("data: {\"choices\":[{\"delta\":{\"content\":\"x\"}}]}\n\n"))}, nil
+				}
+				return &http.Response{StatusCode: 403, Header: http.Header{"Content-Type": []string{"application/json"}},
+					Body: io.NopCloser(strings.NewReader(`{"code":11140,"msg":"request illegal"}`))}, nil
+			}
+			return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": []string{"application/json"}},
+				Body: io.NopCloser(strings.NewReader(`{"code":0,"data":{"accounts":[]}}`))}, nil
+		})},
+		ChatBaseCN: "https://fake.example", BillingBaseCN: "https://fake.example",
+		ChatBaseGlobal: "https://fake.example", BillingBaseGlobal: "https://fake.example",
+	}
+	h := NewHandler(Config{Pool: p, AuthDir: dir, Upstream: up})
+	r := newAutosyncRunner(h, 0)
+
+	r.syncOne("test", autosyncAccount{
+		UID: "u1", AccessToken: "billing-only-token", Domain: "www.workbuddy.ai",
+		ExpiresAt: 2000000000, Producer: "workbuddy",
+	})
+	if r.written != 0 {
+		t.Fatalf("written=%d，只过 billing、聊天被 11140 拒绝的令牌不应覆盖", r.written)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "workbuddy-u1.json")); err == nil {
+		t.Fatal("不应写出凭证文件")
+	}
+}
