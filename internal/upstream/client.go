@@ -337,6 +337,12 @@ const modelBlockMsgMarker = "service info not found"
 // （CJK 不受大小写影响）；单独收录短语而非只收 code，覆盖上游换壳保留措辞的情形。
 const modelMissingMsgMarker = "模型不存在"
 
+// modelOfflineCode WorkBuddy「模型已下线」的业务 code（11166）。答复形如
+// {"code":11166,"msg":"model [x] is offline since 2026-12-03 (replacement: y)"}：
+// 模型在后端已下架，与账号无关、换号救不了，按「该后端无此模型」同链路处理
+// （2026-12-06 生产实测；此前落通用 4xx，每次整池轮转且不收敛）。
+const modelOfflineCode = "11166"
+
 // ModelBlockReason 11102 负缓存条目在 pool.modelCooldowns 里的 reason 前缀。
 // handler 写 BlockModelBackoff；pool.BlockModelClear 按 "11102" 前缀识别条目
 // （与 6004 条目的 "6004 model rate limit" reason 互不干扰，两者共存于同一 map 键）。
@@ -347,13 +353,18 @@ const ModelBlockReason = "11102 model not available"
 // 因此不能单凭一次拒绝就判池级死模型——只有该来源全部适用账号都明确拒绝才收敛。
 const ModelEntitlementReason = "11158 model not allowed for account type"
 
+// ModelOfflineReason 11166「模型已下线」的 (账号,模型) 负缓存 reason。与 11102 同走
+// ErrModelBlocked 链路（BlockModelBackoff / 池级死标记）；reason 单独成串是为了 /status
+// 台账一眼能分清「后端没有」与「已下线」。pool.BlockModelClear 按 "11166" 前缀识别并清除。
+const ModelOfflineReason = "11166 model offline"
+
 // IsModelBlocked 报告 body 是否是「该后端无此模型」的确定性答复（11102，及智谱
-// 同义的 1211「模型不存在」）。
+// 同义的 1211「模型不存在」，以及 WorkBuddy 的 11166「模型已下线」）。
 //
 // 只比对 code/msg 等独立字段，绝不做整段文本子串匹配：错误体还带 requestId 等字段，
 // 拿整段文本匹配会把 "11102" 撞在 ID 上、误避让一个本来能用的模型（reference
 // converter._parse_not_servable 的坑，app/model_blocks.py:408-411 讨论）。
-// 判定 = code 字段精确等于 "11102"/"1211"，或 msg/message 字段命中窄短语
+// 判定 = code 字段精确等于 "11102"/"1211"/"11166"，或 msg/message 字段命中窄短语
 // "service info not found"/"模型不存在"（任一命中即真）。只看 400/404：429 带
 // 11102 属限流语义（不在此判定范围）。
 // 字段遍历覆盖顶层与 error 子对象两层（对齐 converter 的 nodes 收集口径）。
@@ -361,8 +372,9 @@ func IsModelBlocked(status int, body string) bool {
 	if (status != http.StatusBadRequest && status != http.StatusNotFound) || body == "" {
 		return false
 	}
-	// 轻量预检：body 既无 "11102"/"1211" 又无 marker 时直接短路（大多数 4xx 零分配返回）。
+	// 轻量预检：body 既无 "11102"/"1211"/"11166" 又无 marker 时直接短路（大多数 4xx 零分配返回）。
 	if !strings.Contains(body, modelBlockCode) && !strings.Contains(body, modelBlockCodeZcode) &&
+		!strings.Contains(body, modelOfflineCode) &&
 		!strings.Contains(strings.ToLower(body), modelBlockMsgMarker) && !strings.Contains(body, modelMissingMsgMarker) {
 		return false
 	}
@@ -387,7 +399,7 @@ func IsModelBlocked(status int, body string) bool {
 			}
 		}
 	}
-	if code == modelBlockCode || code == modelBlockCodeZcode {
+	if code == modelBlockCode || code == modelBlockCodeZcode || code == modelOfflineCode {
 		return true
 	}
 	if strings.Contains(msg, modelMissingMsgMarker) {
@@ -403,6 +415,16 @@ func IsModelEntitlement(status int, body string) bool {
 		return false
 	}
 	return hasBusinessCode(body, "11158")
+}
+
+// IsModelOffline 报告 body 是否是「模型已下线」的确定性答复（11166）。只看 400/404，
+// 且只认结构化 code 字段（与 IsModelEntitlement 同口径：requestId 等字段里的数字不当业务码）。
+func IsModelOffline(status int, body string) bool {
+	if (status != http.StatusBadRequest && status != http.StatusNotFound) || body == "" ||
+		!strings.Contains(body, modelOfflineCode) {
+		return false
+	}
+	return hasBusinessCode(body, modelOfflineCode)
 }
 
 // hasBusinessCode reports whether a JSON error envelope contains an exact

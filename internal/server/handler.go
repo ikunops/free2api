@@ -2546,7 +2546,13 @@ func (h *Handler) chatEndpoint(w http.ResponseWriter, r *http.Request, proto cha
 		// 11133 参数类不在此列（可能是请求侧问题，见 modeldead.go 头注）。
 		switch ue.Kind {
 		case upstream.ErrModelBlocked:
-			h.modelDead.mark(realm, producer, bareModel, "upstream: no such model on backend")
+			// 11166「模型已下线」与 11102 同链路，但原因单独写明：排查时能分清
+			// 「后端从来没有这个模型」与「上游下架了」（上游常在 msg 里给替代型号）。
+			reason := "upstream: no such model on backend"
+			if upstream.IsModelOffline(ue.Status, ue.Msg) {
+				reason = "upstream: model offline (11166)"
+			}
+			h.modelDead.mark(realm, producer, bareModel, reason)
 		case upstream.ErrModelEntitlement:
 			if !h.cfg.Pool.HasCandidateForModel(tried, bareModel, producer, realm) {
 				h.modelDead.mark(realm, producer, bareModel, "upstream: model not allowed for current account type")
@@ -2796,11 +2802,16 @@ func (h *Handler) applyErrorPolicy(uid string, kind upstream.ErrKind, body, mode
 		// 不罚账号（无冷却/熔断/NoteError，同 ErrContentBlocked 待遇）；但**仍然轮转**
 		// ——不同账号可能有不同的模型权限，值得换号再试一次。
 	case upstream.ErrModelBlocked:
-		// 11102「该后端无此模型」：(账号, 模型) 负缓存避让。复用 modelCooldowns 机制
-		// （与 6004 同域），写 modelCooldowns[model]，Until 为指数退避 TTL（6h 起、封顶
-		// 24h）。选号侧 healthyForModel 对该账号自动避开该模型；切模型/切账号即可用。
-		// 立即换号（本轮 continue），该账号该模型冷却，下次选号避开。
-		h.cfg.Pool.BlockModelBackoff(uid, model, upstream.ModelBlockReason)
+		// 11102「该后端无此模型」/ 11166「模型已下线」：(账号, 模型) 负缓存避让。复用
+		// modelCooldowns 机制（与 6004 同域），写 modelCooldowns[model]，Until 为指数退避
+		// TTL（6h 起、封顶 24h）。选号侧 healthyForModel 对该账号自动避开该模型；切模型/
+		// 切账号即可用。立即换号（本轮 continue），该账号该模型冷却，下次选号避开。
+		// 不喂连败计数：下线/不存在的是模型，不是账号。
+		reason := upstream.ModelBlockReason
+		if uerr != nil && upstream.IsModelOffline(uerr.Status, body) {
+			reason = upstream.ModelOfflineReason
+		}
+		h.cfg.Pool.BlockModelBackoff(uid, model, reason)
 	case upstream.ErrModelEntitlement:
 		// 11158「模型存在，但当前账号类型无权使用」：账号本身没坏，只避让这一对
 		// (账号, 模型)。仍然换号——同来源可能还有更高套餐的号能调用；只有轮转后
