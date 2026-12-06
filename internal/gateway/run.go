@@ -357,6 +357,9 @@ func Start(opts Options) (*Instance, error) {
 	// 通道口自身不挂管理面（channels.go 里 AdminEnabled=false），不需要这个回调。
 	baseCfg.ChannelStatus = runner.Status
 	h := server.NewHandler(baseCfg)
+	// 池级死模型表：主口与各出口口共用一份（号池 / 粘性 / 冷却都是共享的，这张表不能各持
+	// 一份，否则主口标死的模型在专用口照列）。必须在下方 Reconcile 之前交给 runner。
+	runner.ShareModelDead(h.SharedModelDead())
 	// zcode 额度收敛快照：先读回上次的结果（跨重启保留，避免重启后头几秒把整家 GLM
 	// 目录当「可用」列出去），再后台热一遍拿新值。见 server.LoadZCodeEntitled / WarmCredits。
 	server.SetZCodeEntitledPath(ZCodeEntitledJSONPath(cfg.StateFile))

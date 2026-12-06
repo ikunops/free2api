@@ -22,6 +22,10 @@ package server
 // (realm, producer, model) 的池级标记。收敛代价：每个死模型每天至多一次失败请求。
 // 持久化：data/modeldead.json（路径由 AuthDir 同级 data/ 派生，与 state.json 同目录），
 // 重启不丢；/admin/modeldead 可查看，DELETE 可手动清除（用户判定标记有误时）。
+//
+// 多出口共享：主口与各出口口是同一进程里的多个 handler，必须共用同一份表——各持一份的话，
+// 主口标死的模型在专用口照列、照烧轮转（要等重启才认），几个口还会轮流覆盖同一个落盘文件。
+// 经 Config.ModelDead 传递（ChannelRunner.ShareModelDead 注入）；未注入的 handler 自建一份。
 
 import (
 	"encoding/json"
@@ -42,9 +46,9 @@ type modelDeadEntry struct {
 	Reason string    `json:"reason,omitempty"`
 }
 
-// modelDeadList 池级死模型集合。锁内完成读改写与落盘（文件很小、写频率极低：
+// ModelDeadList 池级死模型集合。锁内完成读改写与落盘（文件很小、写频率极低：
 // 只在标记/清除时写，读路径纯内存）。
-type modelDeadList struct {
+type ModelDeadList struct {
 	mu      sync.Mutex
 	path    string
 	entries map[string]modelDeadEntry
@@ -52,8 +56,8 @@ type modelDeadList struct {
 
 // newModelDeadList 从 path 加载（无文件/损坏 → 空表，不报错：负缓存是优化不是事实源）。
 // 单条坏记录（如 until 时间格式不对）只跳过该条，不拖垮整表——这个文件允许手工编辑。
-func newModelDeadList(path string) *modelDeadList {
-	m := &modelDeadList{path: path, entries: map[string]modelDeadEntry{}}
+func newModelDeadList(path string) *ModelDeadList {
+	m := &ModelDeadList{path: path, entries: map[string]modelDeadEntry{}}
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		return m
@@ -94,7 +98,7 @@ func deadKey(realm, producer, bare string) string {
 // mark 标记一个模型不可用，TTL 从现在起算；重复标记刷新 Until（取最新观测）。
 // 落盘失败只降级为进程内标记（下次启动重新收敛），不向调用方报错——调用方在
 // 错误透传路径上，没有更好的处理办法。
-func (m *modelDeadList) mark(realm, producer, bare, reason string) {
+func (m *ModelDeadList) mark(realm, producer, bare, reason string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.entries[deadKey(realm, producer, bare)] = modelDeadEntry{
@@ -105,7 +109,7 @@ func (m *modelDeadList) mark(realm, producer, bare, reason string) {
 }
 
 // active 该模型当前是否处于死标记期（含 TTL 判定；过期条目惰性清除）。
-func (m *modelDeadList) active(realm, producer, bare string) bool {
+func (m *ModelDeadList) active(realm, producer, bare string) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	e, ok := m.entries[deadKey(realm, producer, bare)]
@@ -122,7 +126,7 @@ func (m *modelDeadList) active(realm, producer, bare string) bool {
 
 // revive 删除一条死标记（模型在真实请求中已成功，说明先前判定已过期/误杀）。
 // 与 mark 共用锁与落盘路径；不存在时零动作。返回是否实际删除。
-func (m *modelDeadList) revive(realm, producer, bare string) bool {
+func (m *ModelDeadList) revive(realm, producer, bare string) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	key := deadKey(realm, producer, bare)
@@ -135,7 +139,7 @@ func (m *modelDeadList) revive(realm, producer, bare string) bool {
 }
 
 // snapshot 管理端视图：键 + 条目（含已过期未清理的，调用方可感知全量）。
-func (m *modelDeadList) snapshot() map[string]modelDeadEntry {
+func (m *ModelDeadList) snapshot() map[string]modelDeadEntry {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	out := make(map[string]modelDeadEntry, len(m.entries))
@@ -146,7 +150,7 @@ func (m *modelDeadList) snapshot() map[string]modelDeadEntry {
 }
 
 // clear 手动清除全部标记（用户判定误杀时）；返回清除条数。
-func (m *modelDeadList) clear() int {
+func (m *ModelDeadList) clear() int {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	n := len(m.entries)
@@ -156,7 +160,7 @@ func (m *modelDeadList) clear() int {
 }
 
 // pruneAndSaveLocked 清过期条目后落盘。调用方须持锁。
-func (m *modelDeadList) pruneAndSaveLocked() {
+func (m *ModelDeadList) pruneAndSaveLocked() {
 	now := time.Now()
 	for k, e := range m.entries {
 		if now.After(e.Until) {
@@ -183,3 +187,7 @@ func (h *Handler) adminModelDeadClear(w http.ResponseWriter, r *http.Request) {
 	n := h.modelDead.clear()
 	writeJSON(w, http.StatusOK, map[string]any{"cleared": n})
 }
+
+// SharedModelDead 导出本 handler 的池级死模型表句柄，供多出口的子 handler 复用
+// （gateway 在主 handler 建好后经 ChannelRunner.ShareModelDead 注入，见 Config.ModelDead）。
+func (h *Handler) SharedModelDead() *ModelDeadList { return h.modelDead }

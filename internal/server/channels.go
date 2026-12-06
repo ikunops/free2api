@@ -101,6 +101,16 @@ func newChannelRunner(base Config, retryEvery time.Duration) *ChannelRunner {
 	return r
 }
 
+// ShareModelDead 让之后启动的出口子 handler 复用主口的池级死模型表。多出口是同一进程里的
+// 多个 listener，号池 / 粘性 / 冷却都是共享的；这张表若各口各持一份，主口标死的模型在专用口
+// 照列、照烧轮转，几个口还会轮流覆盖同一个 modeldead.json。须在 Reconcile 之前调用
+// （已经起好的出口不会换表）。
+func (r *ChannelRunner) ShareModelDead(m *ModelDeadList) {
+	r.mu.Lock()
+	r.base.ModelDead = m
+	r.mu.Unlock()
+}
+
 // retryLoop 后台重试「该在但没起来」的通道（见 want 字段注释）。
 // 只补起，不停任何已运行通道——停/改仍由 Reconcile 负责，两者互不干扰。
 func (r *ChannelRunner) retryLoop(every time.Duration) {

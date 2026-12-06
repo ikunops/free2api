@@ -98,6 +98,10 @@ type Config struct {
 	// ProducerAllow 该处理器只服务哪些 AI 客户端（空 = 全部）。多出口用：
 	// 每个出口是一份独立 Handler，只有这一项与 Output 不同（见 channels.go）。
 	ProducerAllow []string
+	// ModelDead 池级死模型表（modeldead.go）。多出口用：出口口的子 handler 经它复用主口的那
+	// 一份（gateway 在主 handler 建好后通过 ChannelRunner.ShareModelDead 注入）。nil = 自建。
+	// 各口若各持一份：主口标死的模型在专用口照列、照烧轮转，落盘文件还会互相覆盖。
+	ModelDead *ModelDeadList
 	// ChannelID / ChannelStatus 只给多出口用：前者标识「我是哪个口」（日志/回显），
 	// 后者回读到全部通道的运行状态（主口的管理页据此显示各口是否在听）。
 	ChannelID     string
@@ -169,7 +173,7 @@ type Handler struct {
 	wafIP wafIPGate
 	// modelDead 池级死模型负缓存（modeldead.go）：上游权威答复「无此模型」的
 	// 模型从目录与路由剔除，TTL 到期自动复测。落盘持久，重启不丢。
-	modelDead *modelDeadList
+	modelDead *ModelDeadList
 }
 
 // creditsPrewarmDelay：启动后多久在后台预热一次余额。生产固定 3s（让监听先就绪）。
@@ -200,7 +204,12 @@ func NewHandler(cfg Config) *Handler {
 	if authDir == "" {
 		authDir = "./auths"
 	}
-	h.modelDead = newModelDeadList(filepath.Join(filepath.Dir(authDir), "data", "modeldead.json"))
+	if cfg.ModelDead != nil {
+		// 多出口的子 handler：复用主口那一份（同一进程的各个口必须看到同一份标记）。
+		h.modelDead = cfg.ModelDead
+	} else {
+		h.modelDead = newModelDeadList(filepath.Join(filepath.Dir(authDir), "data", "modeldead.json"))
+	}
 	h.mux.HandleFunc("POST /v1/chat/completions", h.withAuth(h.chatCompletions))
 	// Responses 出口：Codex 等只认 wire_api="responses" 的客户端直连本进程，
 	// 不再需要外挂一个协议翻译进程（见 sink.go / internal/responses）。
