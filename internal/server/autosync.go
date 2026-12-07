@@ -257,12 +257,29 @@ func (r *autosyncRunner) syncOne(kind string, a autosyncAccount) {
 		if curTok == a.AccessToken {
 			return // 令牌一致，无需动作
 		}
-		// 令牌不同：只有当本地令牌的过期时间严格更晚时才覆盖。
+		// 令牌不同：只有当本地令牌的过期时间严格更晚时才考虑覆盖。
 		// 相等或更早说明池里的是更新的（可能是网关自己 refresh 过），不覆盖。
 		if a.ExpiresAt <= cur.ExpiresAtValue() {
 			r.mu.Lock()
 			r.skipped++
 			r.mu.Unlock()
+			return
+		}
+		// 池里这个账号最近真实成功过 → 说明当前凭证是好的，不覆盖。
+		//
+		// 为什么需要这条：上游的账号级风控（11140「账号存在异常行为」）是**按令牌**
+		// 判的——同一账号的两把令牌可能一把被标记、一把正常（2026-12-07 实测
+		// 027wuhan_do：desktop 快照的令牌打 chat 回 11140，而 wb-switch 那把正常）。
+		// 而 billing / activity 这类接口两把都过，靠「验证令牌可用」根本分不出来，
+		// 探测用哪个模型也可能刚好避开风控触发条件。最可靠的信号是：池里当前这把
+		// 令牌**刚刚真实服务成功过**——那就没有任何理由拿别的去替换它。
+		if st, ok := r.h.cfg.Pool.Status(a.UID); ok &&
+			!st.LastSuccessTime.IsZero() && time.Since(st.LastSuccessTime) < 24*time.Hour {
+			r.mu.Lock()
+			r.skipped++
+			r.mu.Unlock()
+			log.Printf("[autosync] %s 最近 %s 成功过（池里凭证正常），不覆盖",
+				labelOf(a), time.Since(st.LastSuccessTime).Truncate(time.Minute))
 			return
 		}
 	}

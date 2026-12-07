@@ -234,3 +234,28 @@ func TestAutosyncRejectsTokenThatOnlyPassesBilling(t *testing.T) {
 		t.Fatal("不应写出凭证文件")
 	}
 }
+
+// TestAutosyncSkipsAccountRecentlyServingSuccessfully 池里账号最近真实成功过 →
+// 不覆盖它的凭证。回归 2026-12-07：027wuhan_do 的 desktop 令牌能过 billing 和
+// activity，但打 chat 被 11140 拒；而池里 wb-switch 那把一直在正常服务。
+// 只靠"验证令牌可用"分不出这两把，必须看"池里这把是否刚服务成功过"。
+func TestAutosyncSkipsAccountRecentlyServingSuccessfully(t *testing.T) {
+	dir := t.TempDir()
+	a := &auth.Auth{UID: "u1", AccessToken: "working-token", Domain: "www.workbuddy.ai", ExpiresAt: 1000000000}
+	p := testPoolWith(a)
+	// 标记该账号刚成功过（池状态里的 LastSuccessTime）。
+	p.NoteSuccess("u1")
+	h := NewHandler(Config{Pool: p, AuthDir: dir, Upstream: autosyncTestUpstream(t, "new-token")})
+	r := newAutosyncRunner(h, 0)
+
+	r.syncOne("test", autosyncAccount{
+		UID: "u1", AccessToken: "new-token", Domain: "www.workbuddy.ai",
+		ExpiresAt: 2000000000, Producer: "workbuddy", // 更新且能过验证
+	})
+	if r.written != 0 {
+		t.Fatalf("written=%d，池里账号刚成功过时不应覆盖", r.written)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "workbuddy-u1.json")); err == nil {
+		t.Fatal("不应写出凭证文件")
+	}
+}
