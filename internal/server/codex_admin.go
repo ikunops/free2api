@@ -149,8 +149,7 @@ func (h *Handler) suggestedBaseURL() string {
 // 客户端在模型选择器里看到的就是 full_id，写进去也才与 /v1/models 逐字一致。
 func (h *Handler) suggestedModels() []string {
 	out := []string{}
-	// 只读目录快照：这里只是「建议填哪个模型」的展示值，不值得为它串行探六家上游。
-	for _, m := range h.availableOutputModelsWith(h.readCatalogs(false)) {
+	for _, m := range h.availableOutputModels() {
 		if sel, _ := m["selected"].(bool); sel {
 			if full, _ := m["full_id"].(string); full != "" {
 				out = append(out, full)

@@ -368,13 +368,6 @@ func (d *desktop) startGateway() error {
 			if !held {
 				break
 			}
-			if i == 6 {
-				// 兜底：持有者没在监听（残壳 / 只握租约 / 正在退出），
-				// pidListeningOn 拿不到它，reclaimOn 的端口分支就无从下手。
-				// 这时按「所有 free2api 进程」再扫一轮。
-				log.Printf("端口 %s 租约仍被持有但无监听者，按进程名兜底清场", listen)
-				d.reclaimAllFree2API()
-			}
 		}
 		if held {
 			err := fmt.Errorf("端口 %s 的控制权仍在另一个程序手里（不是本目录的 free2api，已拒绝接管）", listen)

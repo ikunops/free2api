@@ -577,10 +577,7 @@ func (h *Handler) adminOutputGet(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Query().Get("refresh") == "1" {
 		h.invalidateCatalogCaches()
 	}
-	// catalog=0：只读目录缓存、绝不打上游（前端首屏用）。默认仍是实时口径，
-	// 保存清单等需要「此刻真实目录」的路径行为不变。
-	live := r.URL.Query().Get("catalog") != "0"
-	writeJSON(w, http.StatusOK, h.outputViewLive(live))
+	writeJSON(w, http.StatusOK, h.outputView())
 }
 
 // invalidateCatalogCaches 清空五路模型目录探测缓存的时间戳（CN 动态 / zcode /
@@ -767,14 +764,6 @@ func (h *Handler) outputCfg() OutputConfig {
 
 // outputView /admin/output 的响应体：当前值 + 可选项 + 落盘位置。
 func (h *Handler) outputView() map[string]any {
-	return h.outputViewLive(true)
-}
-
-// outputViewLive 同 outputView，额外决定目录走实时拉取还是只读快照。
-//
-// 面板首屏必须走 false：六个来源串行探测一次要 9 秒（见 catalog_snapshot.go），
-// 而首屏只需要「当前配置 + 已缓存的可勾清单」。模型清单随后由前端自己的刷新补上。
-func (h *Handler) outputViewLive(live bool) map[string]any {
 	path := ""
 	if h.cfg.Output != nil {
 		path = h.cfg.Output.Path()
@@ -799,7 +788,7 @@ func (h *Handler) outputViewLive(live bool) map[string]any {
 		},
 		// available_models 输出侧可勾选清单：上游当前下发的模型（裸 id）+ 是否已选中。
 		// 只读 fetchDynamicModels 的 1h 缓存，不额外打上游；上游没号/拉失败 → 空数组。
-		"available_models": h.availableOutputModelsWith(h.readCatalogs(live)),
+		"available_models": h.availableOutputModels(),
 		"persisted":        path != "",
 		// 额外出口：配置 + 运行时状态分开给（配置是用户写的，status 是真实监听情况）。
 		"channels":       h.outputCfg().Channels,

@@ -64,8 +64,76 @@
 - 修改模型前缀、费率后缀、发布清单、realm/producer 选择逻辑时，必须同时检查对外拼名与入站剥名，并补回归测试。
 - 修改号池并发、冷却、熔断、粘性或过期积分窗口时，必须检查单账号并发上限与多出口共享状态。
 - 修改 `internal/webui/index.html` 时，同时检查嵌入式页面测试与两个二进制的重建。
+- **管理页改动必须跑运行时验收**（见下条，`go build` 不校验内嵌 JS/HTML）。
 - 修改 WebView2、悬浮窗、端口启停、看门狗时，按桌面生命周期回归；不能只看网页版。
 - 需要重启当前正在承流的网关时，先准备好独立的重启动作，再停旧进程；不要在同一连接里“先关再拉”。
+
+### 管理页（embed HTML）改动必须跑运行时验收
+
+`go build` 只校验 Go，**完全不校验内嵌的 JS/HTML**。改完页面后「编译通过」不代表页面能用。
+
+强制流程（缺一步不算完成）：
+
+1. `go build -buildvcs=false ./...`、`go vet ./...`、`go test ./internal/webui/ ./internal/server/`
+2. **启动隔离实例**（独立 `auths`/`data` 目录 + 非生产端口），不要动正在承流的实例
+3. **无头浏览器打开页面并断言**，至少覆盖：
+   - 控制台无 `Runtime.exceptionThrown`
+   - 目标元素真的渲染出来（`querySelector` 命中数 > 0）
+   - **交互要点一遍**：点击按钮 → 断言状态变化（菜单展开、弹窗 `open=true`、列表变化、请求发出）
+   - 容器无溢出：`scrollWidth <= clientWidth`
+4. 汇报时附「检查项 / 通过 / 失败」的数字，不接受「看着对」
+
+工具（三道。改管理页要全跑；手头没有原型时至少跑另两道，并在汇报里写明 geo-diff 没跑）：
+
+| 脚本 | 查什么 | 何时暴露问题 |
+|---|---|---|
+| `scripts/css-audit.mjs` | CSS 完整性：① 重复选择器冲突值 ② 关键类无样式 ③ @media 外壳丢失 | 改完立刻 |
+| `scripts/geo-diff.mjs` | 原型 vs 生产**逐项几何比对**（左/宽/高 + computed style） | 改完立刻 |
+| `scripts/ui-check.mjs` | 运行时断言：交互、弹窗、路由、控制台、聚焦态、图标完整性、表单边框（以输出的 通过数/总数 为准） | 启动实例后 |
+
+用法（原型 HTML 是设计稿，不在仓库里：`--proto` 填它在本机的路径）：
+
+```bash
+node scripts/css-audit.mjs                                              # 只查生产页自身（①②），不需要原型
+node scripts/css-audit.mjs internal/webui/index.html "--proto=<原型.html 的路径>"   # 带上 ③ @media 外壳比对
+node scripts/geo-diff.mjs "--proto=file:///<原型.html 的路径>" "--prod=http://127.0.0.1:<端口>/" --stage=login2 "--theme=dark"
+node scripts/ui-check.mjs http://127.0.0.1:<端口>/ --shot=out.png
+```
+
+没有原型时 `css-audit`（不带 `--proto`）和 `ui-check` 照跑；`geo-diff` 跑不了——它就是拿原型当基准的。
+三个脚本的开关都写成 `--名字=值`，`geo-diff` 的 `--theme` 深浅各跑一遍。
+
+已知坑（均为「以为改完实际没生效」）：
+
+- 跨行 `String.replace` 在 **CRLF** 文件上静默失败 → 用**单行片段**替换，或先读原文再拼。
+- 往 6000 行 HTML 里用字符串锚点插代码，可能插进函数体内 → 先解析顶层函数边界再插。
+- 移植函数的依赖闭包要**迭代到收敛**（实测 `acctView` → `recoverOf` → `KEY_CLIENTS` → `dlgTriggers` 连环缺）。
+- 多行变量声明只抓到第一行 → 语法炸。
+- 正则替换后必须**断言命中了目标**（`if (!s.includes(target)) fail`），否则会误以为改过。
+- **类名撞车**：上游遗留的 `ol.steps`（帮助页，特异性 0,1,1）会压过移植的 `.steps`（0,1,0）。
+  实测导致 `padding-left:20px` / `line-height:2` / `margin-bottom:0` 全错 → 步骤条被推到右边、字距过大。
+  修法：把不需要的那一套改成别的名字（`hsteps`），**不要去堆 `!important`**。
+- **组件类前缀丢失**：本页按钮样式拆成 `.btn`（inline-flex + gap，管排版）和 `.pri`（只管颜色）。
+  只写 `class="pri"` 或干脆不写 class，会退回裸 `button{padding:7px 13px;font-weight:400;line-height:normal}`，
+  表现为「图标和文字挤在一起」「按钮比字宽/窄」。移植时原型写 `class="btn pri"`，本地必须一对整搬。
+  `geo-diff.mjs` 的「按钮排版细项」会直接抓 padding/weight/letter-spacing/line-height 是否全同。
+- **容器类名不匹配**：函数 `stepsHtml()` 输出 `<li>`，装进 `<ol class="lgsteps">` 则竖向规则全部失效
+  （`lgsteps` 是横向 flex）→ 步骤条横着挤。改结构时先确认**容器 class 和 CSS 选择器是同一套**。
+- **ICON 表缺 key → `d="undefined"`**：`svg(k)` 里 `ICON[k]` 查不到时输出 `<path d="undefined">`，
+  SVG 盒子照占 16px + gap，但什么都没画 → 「按钮宽度和文字长度对不上」。
+  合并上游时 ICON 表容易整块丢 key（实测丢 `external`）。
+  防守：`ui-check.mjs` 的「图标路径无 undefined」全页扫 `svg path`；
+  改图标时先跑 `node -e` 对比 `ICON` keys 与 `svg("...")` 调用是否对得上。
+- **聚焦双框（`:focus` + `:focus-visible` 叠加）**：本页 `input:focus` 画 box-shadow 光圈，
+  又有一条 `input:focus-visible` 再画 outline。鼠标点击聚焦时**两条规则同时命中**，
+  光圈外面再套一圈描边 → 用户说「点击还是两个框」。
+  原型只有全局 `:focus-visible` 一条；输入框聚焦的正确视觉 = 边框变色 + 光圈，**不画 outline**。
+  验证方法：用 CDP `Input.dispatchMouseEvent` 真点（不是 `.focus()`），再读 computed style 的
+  outline/boxShadow。「有效框层数」应为边框+光圈（一体），不能出现 outline 实线。
+- **验证脚本对「点击态」无效**：所有几何比对脚本量的是默认态；用户报的往往是**交互后**的样式
+  （聚焦、hover、展开）。`ui-check` 现在含聚焦态边框检查；新增交互样式时同步加对应断言。
+
+
 
 ## [待确认]
 

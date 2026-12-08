@@ -14,3 +14,9 @@ scripts/register-keepalive-task.ps1   text eol=crlf
 # Pure-Python guards carry no CRLF requirement; LF keeps diffs quiet.
 scripts/check-launcher-files.py       text eol=lf
 scripts/install_hooks.py              text eol=lf
+
+# Release binaries and their checksums (release/). `binary` = never touch line endings;
+# SHA256SUMS.txt stays LF so `sha256sum -c` works right after any checkout, whatever
+# core.autocrlf is set to on that machine.
+release/*.exe            binary
+release/SHA256SUMS.txt   text eol=lf

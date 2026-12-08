@@ -98,6 +98,10 @@ type Config struct {
 	// ProducerAllow 该处理器只服务哪些 AI 客户端（空 = 全部）。多出口用：
 	// 每个出口是一份独立 Handler，只有这一项与 Output 不同（见 channels.go）。
 	ProducerAllow []string
+	// ModelDead 池级死模型表（modeldead.go）。多出口用：出口口的子 handler 经它复用主口的那
+	// 一份（gateway 在主 handler 建好后通过 ChannelRunner.ShareModelDead 注入）。nil = 自建。
+	// 各口若各持一份：主口标死的模型在专用口照列、照烧轮转，落盘文件还会互相覆盖。
+	ModelDead *ModelDeadList
 	// ChannelID / ChannelStatus 只给多出口用：前者标识「我是哪个口」（日志/回显），
 	// 后者回读到全部通道的运行状态（主口的管理页据此显示各口是否在听）。
 	ChannelID     string
@@ -169,8 +173,15 @@ type Handler struct {
 	wafIP wafIPGate
 	// modelDead 池级死模型负缓存（modeldead.go）：上游权威答复「无此模型」的
 	// 模型从目录与路由剔除，TTL 到期自动复测。落盘持久，重启不丢。
-	modelDead *modelDeadList
+	modelDead *ModelDeadList
 }
+
+// creditsPrewarmDelay：启动后多久在后台预热一次余额。生产固定 3s（让监听先就绪）。
+// 单独抽成变量是为了测试：用例里的假上游按「只有当前用例在调用」写计数（裸 map，不加锁），
+// 而预热会给池里每个账号各起一个 goroutine 打上游——用例早已跑完，这些 goroutine 才并发
+// 写进同一个 map，偶发 fatal error: concurrent map writes（不可恢复，整个包的结果一起作废）。
+// 测试把它推到不会触发（见 prewarm_test.go）。
+var creditsPrewarmDelay = 3 * time.Second
 
 // NewHandler 构建 handler。
 func NewHandler(cfg Config) *Handler {
@@ -193,7 +204,12 @@ func NewHandler(cfg Config) *Handler {
 	if authDir == "" {
 		authDir = "./auths"
 	}
-	h.modelDead = newModelDeadList(filepath.Join(filepath.Dir(authDir), "data", "modeldead.json"))
+	if cfg.ModelDead != nil {
+		// 多出口的子 handler：复用主口那一份（同一进程的各个口必须看到同一份标记）。
+		h.modelDead = cfg.ModelDead
+	} else {
+		h.modelDead = newModelDeadList(filepath.Join(filepath.Dir(authDir), "data", "modeldead.json"))
+	}
 	h.mux.HandleFunc("POST /v1/chat/completions", h.withAuth(h.chatCompletions))
 	// Responses 出口：Codex 等只认 wire_api="responses" 的客户端直连本进程，
 	// 不再需要外挂一个协议翻译进程（见 sink.go / internal/responses）。
@@ -215,6 +231,15 @@ func NewHandler(cfg Config) *Handler {
 		h.mux.HandleFunc("POST /admin/accounts/{uid}/disable", h.withAuth(h.adminAccountDisable))
 		h.mux.HandleFunc("POST /admin/accounts/{uid}/enable", h.withAuth(h.adminAccountEnable))
 		h.mux.HandleFunc("POST /admin/accounts/{uid}/revive", h.withAuth(h.adminAccountRevive))
+		// 手动刷新凭证：不必等到临近过期，强制向上游换一次 access_token。
+		h.mux.HandleFunc("POST /admin/accounts/{uid}/refresh", h.withAuth(h.adminAccountRefresh))
+		// 浏览器登录（添加账号 / 重新登录）：start 建会话拿授权 URL，poll 轮询直到完成。
+		// 恢复本机登录态：GET 列出可找回的号，POST 用本机那份覆盖池里的失效凭证。
+		h.mux.HandleFunc("GET /admin/recover", h.withLocalOrAuth(h.adminRecover))
+		h.mux.HandleFunc("POST /admin/recover", h.withLocalOrAuth(h.adminRecoverImport))
+		h.mux.HandleFunc("POST /admin/login/start", h.withLocalOrAuth(h.adminLoginStart))
+		h.mux.HandleFunc("GET /admin/login/poll", h.withLocalOrAuth(h.adminLoginPoll))
+		h.mux.HandleFunc("POST /admin/login/cancel", h.withLocalOrAuth(h.adminLoginCancel))
 		// 运行态复位（清冷却 + 清失败计数）：全池 / 点名 / 按生产者。不清 disabled 位。
 		h.mux.HandleFunc("POST /admin/accounts/reset", h.withAuth(h.adminAccountsReset))
 		// 池级死模型负缓存（modeldead.go）：GET 看标记全量，DELETE 手动清除（误杀兜底）。
@@ -283,10 +308,10 @@ func NewHandler(cfg Config) *Handler {
 	h.mux.HandleFunc("GET /healthz", h.healthz)
 	// 启动预热一次余额：ZCode 的 credits 只能从 /admin/credits 链路读到（套餐
 	// token 不在反代凭据里），不预热则重启后池里恒 0，硬冷却永远解不开。
-	// 延迟 3s 让监听先就绪；失败只影响本轮，页面刷新会再触发。
+	// 延迟 creditsPrewarmDelay 让监听先就绪；失败只影响本轮，页面刷新会再触发。
 	go func() {
 		defer func() { _ = recover() }()
-		time.Sleep(3 * time.Second)
+		time.Sleep(creditsPrewarmDelay)
 		h.creditsSnapshot(true)
 	}()
 	return h
@@ -492,6 +517,10 @@ func (h *Handler) resolveModel(model string) (realm, bare string) {
 // 唯一的例外：这个口只服务一家（多出口，ProducerAllow 只有一个来源）时，歧义按这家
 // 落地——客户端连的就是「ZCode 专用口」，它写裸名 glm-4.6 不可能是想打 WorkBuddy。
 // 那种情况下再回 workbuddy 等于把这个口废掉（请求必被出口范围检查挡下）。
+//
+// 推断只对 CN 域生效：global 域（国际版 wba）的号池里只有 workbuddy 一家，不存在归属
+// 歧义，而上面的判据查的是各家的 CN 目录、不带 realm，对 global 请求只会判错（见函数内
+// 注释）。
 func (h *Handler) resolveRoute(model string) (realm, producer, bare string) {
 	// 先剥 realm/producer 前缀，**但先不剥费率后缀**——上游模型名自身就可能以 "-free"
 	// 结尾（opencode 免费层：mimo-v2.6-flash-free 等），无条件剥会改成不存在的名字。
@@ -501,6 +530,15 @@ func (h *Handler) resolveRoute(model string) (realm, producer, bare string) {
 		bare = strings.TrimPrefix(bare, prefix)
 	}
 	bare = h.reconcileRateSuffix(bare, realm, producer)
+	if producer == "" && realm == "global" {
+		// global 域（国际版 wba）的号池里只有 workbuddy 一家，不做跨家推断：modelOwnerEx
+		// 查的是各家的 CN 目录、不带 realm——国际版独有的型号（gpt-6.2-sol / gemini-4-* /
+		// kimi-k3 …）在 CN workbuddy 目录里没有，却可能恰好在 opencode 目录里，于是被判成
+		// opencode；而 opencode 在 global 域没有号，选号恒为空：不打上游直接 503「账号
+		// 暂时不可用」，死标记也落到错误的来源上、永远收敛不了（2026-12-06 生产实测）。
+		// 显式写了 producer 前缀的请求不走这里，照旧尊重。
+		return realm, "", bare
+	}
 	if producer == "" {
 		if owner, ambiguous := h.modelOwnerEx(bare); owner != "" {
 			producer = owner
@@ -760,11 +798,6 @@ func (h *Handler) applyModelInfoFields(entry map[string]any, mi upstream.ModelIn
 // 纯动态：动态拉取失败/无号 → 该域空列表，无静态兜底；
 // global.enabled=false（显式逃生门）时只列 CN（global 名单不出现）。
 func (h *Handler) modelList() []map[string]any {
-	// 先把各来源目录并发拉一轮（已热则全是缓存命中）。往下各段仍旧调自己的
-	// fetch*，拿到的是刚填好的缓存——所以这里只影响冷启动的耗时，不改任何口径。
-	// 串行版在冷缓存实测 9.55s（opencode TLS 抖动 + 多号重试逐段累加），
-	// 客户端首帧超时就是这么来的。
-	h.readCatalogs(true)
 	out := make([]map[string]any, 0)
 	// published 输出白名单（nil = 全放）。账号能跑什么由上游决定，对外吐什么由用户
 	// 在「输出 API」页勾选决定——见 output.go OutputConfig.Models。这里管「列出来」，
@@ -1199,15 +1232,6 @@ func (h *Handler) decorateModelEntry(e map[string]any, mi upstream.ModelInfo, re
 // 只读 fetchDynamicModels 的 1h 缓存（不额外打上游）；无健康号/拉取失败 → 空数组。
 // id 是裸 id（保存时回传这个），full_id 是客户端实际看到的模型名（realm + 输出前缀）。
 func (h *Handler) availableOutputModels() []map[string]any {
-	return h.availableOutputModelsWith(h.readCatalogs(true))
-}
-
-// availableOutputModelsWith 与 availableOutputModels 同口径，目录由调用方给。
-//
-// 拆出来的理由：/admin/output 首屏走「只读快照」路径（set 来自 readCatalogs(false)，
-// 零上游调用），保存清单与测试仍走实时路径。两条路必须共用同一份行构造逻辑，
-// 否则「面板上看到的」与「保存时记的基线」会分成两套口径。
-func (h *Handler) availableOutputModelsWith(set catalogSet) []map[string]any {
 	sel := h.outputCfgModelSet()
 	known := h.outputCfgBaselineSet()
 	rateHint := h.outputCfg().RateHint
@@ -1237,21 +1261,20 @@ func (h *Handler) availableOutputModelsWith(set catalogSet) []map[string]any {
 		return false, reason
 	}
 	groups := make([]group, 0, 4)
-	// 目录来自 catalogSet：实时路径并发拉好，快照路径直接读缓存。这里只做组装。
 	if h.producerAllowed("workbuddy") {
-		groups = append(groups, group{"workbuddy", set.workbuddy})
+		groups = append(groups, group{"workbuddy", h.fetchDynamicModels()})
 	}
 	if h.producerAllowed(upstream.ProducerZCode) {
-		groups = append(groups, group{upstream.ProducerZCode, set.zcode})
+		groups = append(groups, group{upstream.ProducerZCode, h.fetchZCodeCatalog()})
 	}
 	if h.producerAllowed(upstream.ProducerOpenCode) {
-		groups = append(groups, group{upstream.ProducerOpenCode, set.opencode})
+		groups = append(groups, group{upstream.ProducerOpenCode, h.fetchOpenCodeCatalog()})
 	}
 	if h.producerAllowed(upstream.ProducerKilo) {
-		groups = append(groups, group{upstream.ProducerKilo, set.kilo})
+		groups = append(groups, group{upstream.ProducerKilo, h.fetchKiloCatalog()})
 	}
 	if h.producerAllowed(upstream.ProducerQoder) {
-		groups = append(groups, group{upstream.ProducerQoder, set.qoder})
+		groups = append(groups, group{upstream.ProducerQoder, h.fetchQoderCatalog()})
 	}
 	for _, g := range groups {
 		for _, mi := range g.infos {
@@ -1320,9 +1343,7 @@ func (h *Handler) availableOutputModelsWith(set catalogSet) []map[string]any {
 	// 型号静默砍掉。key 用 "global:<id>"，与 CN 的同名型号（fast-model、glm-5.3 …）
 	// 各留一把开关，避免「勾了国内版把国际版一起放开」。
 	if h.cfg.GlobalEnabled && h.producerAllowed("workbuddy") {
-		// 只读路径（live=false）拿不到 global 名单就整段跳过：那是冷启动，后台预热
-		// 补上来后前端重画自然会带上。绝不在这里偷偷打上游——那正是首屏 9 秒的来源。
-		gids, gacct := set.globalIDs, set.globalAcct
+		gids, gacct := h.fetchGlobalModels()
 		ginfos := map[string]upstream.ModelInfo{}
 		for _, gi := range h.cfg.Upstream.FetchGlobalModelInfos(gacct) {
 			ginfos[gi.ID] = gi
@@ -2171,7 +2192,10 @@ func (h *Handler) chatEndpoint(w http.ResponseWriter, r *http.Request, proto cha
 			// workbuddy 模型上会拿智谱凭据打 codebuddy 上游，属静默跨家错路由。
 			if acct == nil || (realm != "" && acct.Realm() != realm) ||
 				(producer != "" && acct.Producer() != producer) {
-				// 粘性号在当前模型不可用（冷却/占满/该模型被 6004 限额）或 realm 不符 → 解绑。
+				// 粘性号在当前模型不可用（冷却/占满/该模型被 6004 限额）或 realm/来源不符
+				// → 解绑，并且**当次就弃用它**。只解绑不置空的话，这一轮仍会拿不符的号发
+				// 请求（凭据与模型不同域/不同家，属静默错路由），要到下一轮才换号。
+				acct = nil
 				unbindSticky()
 			} else if h.cfg.Pool.ExpiringPreferredElsewhere(stickyUID, bareModel, realm, producer, freeModel) {
 				// 绑定号自身无快过期积分，而池中存在同来源、该模型可用且带快过期积分的号：
@@ -2531,7 +2555,13 @@ func (h *Handler) chatEndpoint(w http.ResponseWriter, r *http.Request, proto cha
 		// 11133 参数类不在此列（可能是请求侧问题，见 modeldead.go 头注）。
 		switch ue.Kind {
 		case upstream.ErrModelBlocked:
-			h.modelDead.mark(realm, producer, bareModel, "upstream: no such model on backend")
+			// 11166「模型已下线」与 11102 同链路，但原因单独写明：排查时能分清
+			// 「后端从来没有这个模型」与「上游下架了」（上游常在 msg 里给替代型号）。
+			reason := "upstream: no such model on backend"
+			if upstream.IsModelOffline(ue.Status, ue.Msg) {
+				reason = "upstream: model offline (11166)"
+			}
+			h.modelDead.mark(realm, producer, bareModel, reason)
 		case upstream.ErrModelEntitlement:
 			if !h.cfg.Pool.HasCandidateForModel(tried, bareModel, producer, realm) {
 				h.modelDead.mark(realm, producer, bareModel, "upstream: model not allowed for current account type")
@@ -2781,11 +2811,16 @@ func (h *Handler) applyErrorPolicy(uid string, kind upstream.ErrKind, body, mode
 		// 不罚账号（无冷却/熔断/NoteError，同 ErrContentBlocked 待遇）；但**仍然轮转**
 		// ——不同账号可能有不同的模型权限，值得换号再试一次。
 	case upstream.ErrModelBlocked:
-		// 11102「该后端无此模型」：(账号, 模型) 负缓存避让。复用 modelCooldowns 机制
-		// （与 6004 同域），写 modelCooldowns[model]，Until 为指数退避 TTL（6h 起、封顶
-		// 24h）。选号侧 healthyForModel 对该账号自动避开该模型；切模型/切账号即可用。
-		// 立即换号（本轮 continue），该账号该模型冷却，下次选号避开。
-		h.cfg.Pool.BlockModelBackoff(uid, model, upstream.ModelBlockReason)
+		// 11102「该后端无此模型」/ 11166「模型已下线」：(账号, 模型) 负缓存避让。复用
+		// modelCooldowns 机制（与 6004 同域），写 modelCooldowns[model]，Until 为指数退避
+		// TTL（6h 起、封顶 24h）。选号侧 healthyForModel 对该账号自动避开该模型；切模型/
+		// 切账号即可用。立即换号（本轮 continue），该账号该模型冷却，下次选号避开。
+		// 不喂连败计数：下线/不存在的是模型，不是账号。
+		reason := upstream.ModelBlockReason
+		if uerr != nil && upstream.IsModelOffline(uerr.Status, body) {
+			reason = upstream.ModelOfflineReason
+		}
+		h.cfg.Pool.BlockModelBackoff(uid, model, reason)
 	case upstream.ErrModelEntitlement:
 		// 11158「模型存在，但当前账号类型无权使用」：账号本身没坏，只避让这一对
 		// (账号, 模型)。仍然换号——同来源可能还有更高套餐的号能调用；只有轮转后

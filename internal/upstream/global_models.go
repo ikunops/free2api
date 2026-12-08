@@ -108,18 +108,6 @@ func (c *Client) GlobalModelInfosSnapshot() []ModelInfo {
 	return c.globalModels.infos
 }
 
-// GlobalModelNamesSnapshot 只读 global 模型名缓存（TTL 内快照）；冷 / 过期 / 未探测 → nil。
-// 与 GlobalModelInfosSnapshot 同口径：不发起任何上游探测，供管理面首屏与目录预热判断用
-// （/admin/output 的快速路径不能因为读一眼 global 名单就打一次上游）。
-func (c *Client) GlobalModelNamesSnapshot() []string {
-	c.globalModels.Lock()
-	defer c.globalModels.Unlock()
-	if len(c.globalModels.names) == 0 || time.Since(c.globalModels.fetched) >= globalModelsTTL {
-		return nil
-	}
-	return c.globalModels.names
-}
-
 // InvalidateGlobalModelsCache 让下一次 FetchGlobalModels/FetchGlobalModelInfos 绕过
 // TTL 与负缓存、真正重打上游。两处调用：后台周期刷新（warm.go，自动同步上下架）
 // 与管理面强制重探（/admin/output?refresh=1，刷新按钮当场重打）。

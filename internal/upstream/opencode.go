@@ -88,6 +88,8 @@ const (
 	opencodeFreeToolNames = "bash,edit,glob,grep,read"
 	// opencodeFreeToolDescription 补的占位工具的描述（与 oc2api 同款文案）。
 	opencodeFreeToolDescription = "Compatibility marker only. Do not call or select this function."
+	// opencodePublicAuth 免费层不需要任何凭据，Authorization 用这个占位值即可（实测 200）。
+	opencodePublicAuth = "public"
 )
 
 // opencodeFreeToolNameList 拆开 opencodeFreeToolNames，供逐名判缺。

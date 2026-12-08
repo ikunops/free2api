@@ -165,9 +165,10 @@ func (p *Pool) BlockModelBackoff(uid, model, reason string) {
 }
 
 // BlockModelClear 清除 (账号, 模型) 的 11102 负缓存条目（该模型实测又通了）。半开探测或正常
-// 请求对该模型成功后调用（handler 成功路径）。只清 11102 条目、不碰 6004 独立冷却表——
-// 6004 有自身上游重置墙钟语义，成功不该抹掉（见 NoteSuccess 注释）。reason 前缀判定区分两者：
-// 11102 条目的 reason 恒以 "11102" 开头（见上游 BlockModelReason）。
+// 请求对该模型成功后调用（handler 成功路径）。只清模型维度的负缓存条目（11102「后端无此
+// 模型」/ 11158「账号类型无权」/ 11166「模型已下线」），不碰 6004 独立冷却表——
+// 6004 有自身上游重置墙钟语义，成功不该抹掉（见 NoteSuccess 注释）。reason 前缀判定区分：
+// 三类条目的 reason 分别恒以 "11102"/"11158"/"11166" 开头（见上游 *Reason 常量）。
 func (p *Pool) BlockModelClear(uid, model string) {
 	if uid == "" || model == "" {
 		return
@@ -179,7 +180,8 @@ func (p *Pool) BlockModelClear(uid, model string) {
 		return
 	}
 	mc, exists := e.modelCooldowns[model]
-	if !exists || (!strings.HasPrefix(mc.Reason, "11102") && !strings.HasPrefix(mc.Reason, "11158")) {
+	if !exists || (!strings.HasPrefix(mc.Reason, "11102") && !strings.HasPrefix(mc.Reason, "11158") &&
+		!strings.HasPrefix(mc.Reason, "11166")) {
 		return
 	}
 	delete(e.modelCooldowns, model)

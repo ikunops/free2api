@@ -1,0 +1,197 @@
+package server
+
+import (
+	"encoding/json"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"free2api/internal/auth"
+	"free2api/internal/upstream"
+)
+
+// autosyncTestUpstream 构造一个只对指定令牌返回 200 的 upstream（用于验证逻辑）。
+func autosyncTestUpstream(t *testing.T, goodToken string) *upstream.Client {
+	t.Helper()
+	return &upstream.Client{
+		HTTP: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			status := 401
+			body := `{"error":"unauthorized"}`
+			if r.Header.Get("Authorization") == "Bearer "+goodToken {
+				status = 200
+				body = `{"code":0,"data":{"accounts":[]}}`
+			}
+			return &http.Response{
+				StatusCode: status,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(body)),
+			}, nil
+		})},
+		ChatBaseCN:     "https://fake.example",
+		BillingBaseCN:  "https://fake.example",
+		ChatBaseGlobal: "https://fake.example",
+	}
+}
+
+// TestAutosyncSkipsWhenLocalTokenOlder 本地令牌的过期时间不晚于池里的 → 不覆盖。
+func TestAutosyncSkipsWhenLocalTokenOlder(t *testing.T) {
+	dir := t.TempDir()
+	a := &auth.Auth{UID: "u1", AccessToken: "pool-token", Domain: "www.codebuddy.cn", ExpiresAt: 2000000000}
+	p := testPoolWith(a)
+	h := NewHandler(Config{Pool: p, AuthDir: dir, Upstream: autosyncTestUpstream(t, "new-token")})
+	r := newAutosyncRunner(h, 0)
+
+	r.syncOne("test", autosyncAccount{
+		UID: "u1", AccessToken: "new-token", Domain: "www.codebuddy.cn",
+		ExpiresAt: 1000000000, // 比池里的更早
+		Producer:  "workbuddy",
+	})
+	if r.written != 0 || r.skipped != 1 {
+		t.Fatalf("written=%d skipped=%d，本地令牌更早时应跳过", r.written, r.skipped)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "workbuddy-u1.json")); err == nil {
+		t.Fatal("不应写出凭证文件")
+	}
+}
+
+// TestAutosyncOverwritesWhenNewerAndVerified 本地令牌更新且验证通过 → 覆盖写入。
+func TestAutosyncOverwritesWhenNewerAndVerified(t *testing.T) {
+	dir := t.TempDir()
+	a := &auth.Auth{UID: "u1", AccessToken: "old-token", Domain: "www.codebuddy.cn", ExpiresAt: 1000000000}
+	p := testPoolWith(a)
+	h := NewHandler(Config{Pool: p, AuthDir: dir, Upstream: autosyncTestUpstream(t, "good-token")})
+	r := newAutosyncRunner(h, 0)
+
+	r.syncOne("test", autosyncAccount{
+		UID: "u1", Nickname: "测试号", AccessToken: "good-token",
+		RefreshToken: "rt", Domain: "www.codebuddy.cn",
+		ExpiresAt: 2000000000, Producer: "workbuddy",
+	})
+	if r.written != 1 {
+		t.Fatalf("written=%d，验证通过的新令牌应写入", r.written)
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, "workbuddy-u1.json"))
+	if err != nil {
+		t.Fatalf("凭证文件未写出: %v", err)
+	}
+	var flat struct {
+		AccessToken string `json:"accessToken"`
+		UID         string `json:"uid"`
+		ExpiresAt   int64  `json:"expiresAt"`
+	}
+	if err := json.Unmarshal(raw, &flat); err != nil {
+		t.Fatalf("凭证文件不是合法 JSON: %v", err)
+	}
+	if flat.AccessToken != "good-token" || flat.UID != "u1" || flat.ExpiresAt != 2000000000 {
+		t.Fatalf("写入内容不对: %+v", flat)
+	}
+}
+
+// TestAutosyncRejectsUnverifiedToken 新令牌验证不通过 → 不覆盖（保住池里能用的令牌）。
+func TestAutosyncRejectsUnverifiedToken(t *testing.T) {
+	dir := t.TempDir()
+	a := &auth.Auth{UID: "u1", AccessToken: "old-token", Domain: "www.codebuddy.cn", ExpiresAt: 1000000000}
+	p := testPoolWith(a)
+	h := NewHandler(Config{Pool: p, AuthDir: dir, Upstream: autosyncTestUpstream(t, "good-token")})
+	r := newAutosyncRunner(h, 0)
+
+	r.syncOne("test", autosyncAccount{
+		UID: "u1", AccessToken: "dead-token", Domain: "www.codebuddy.cn",
+		ExpiresAt: 2000000000, Producer: "workbuddy", // 更新但验证不过
+	})
+	if r.written != 0 || r.skipped != 1 {
+		t.Fatalf("written=%d skipped=%d，验证失败时应跳过", r.written, r.skipped)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "workbuddy-u1.json")); err == nil {
+		t.Fatal("验证失败的令牌不应写出")
+	}
+}
+
+// TestAutosyncSkipsIdenticalToken 令牌完全相同 → 零动作（不写盘、不验证）。
+func TestAutosyncSkipsIdenticalToken(t *testing.T) {
+	dir := t.TempDir()
+	a := &auth.Auth{UID: "u1", AccessToken: "same", Domain: "www.codebuddy.cn", ExpiresAt: 1000000000}
+	p := testPoolWith(a)
+	h := NewHandler(Config{Pool: p, AuthDir: dir})
+	r := newAutosyncRunner(h, 0)
+	r.syncOne("test", autosyncAccount{UID: "u1", AccessToken: "same", ExpiresAt: 2000000000, Producer: "workbuddy"})
+	if r.written != 0 || r.skipped != 0 {
+		t.Fatalf("written=%d skipped=%d，相同令牌应零动作", r.written, r.skipped)
+	}
+}
+
+// TestAutosyncPausesSourceAfterRepeatedFailures 连续失败达阈值 → 暂停该来源。
+func TestAutosyncPausesSourceAfterRepeatedFailures(t *testing.T) {
+	h := NewHandler(Config{Pool: testPoolWith(), AuthDir: t.TempDir()})
+	r := newAutosyncRunner(h, 0)
+	for i := 0; i < autosyncFailLimit; i++ {
+		r.noteFail("bad-source", os.ErrPermission)
+	}
+	st := r.states["bad-source"]
+	if st == nil || !st.paused {
+		t.Fatalf("连续 %d 次失败后应暂停，实际 %+v", autosyncFailLimit, st)
+	}
+	// 恢复：成功一次应解除暂停
+	r.noteOK("bad-source", 3)
+	if st.paused || st.fails != 0 {
+		t.Fatalf("成功后应解除暂停，实际 %+v", st)
+	}
+}
+
+// TestReadWBSwitchLedger 账本直读：解析出明文令牌、realm 按 variant/domain 判定。
+func TestReadWBSwitchLedger(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "accounts.json")
+	raw := `{
+	  "0": {"uid":"u-cn","nickname":"CN号","domain":"www.codebuddy.cn","variant":"cn",
+	        "access_token":"tok-cn","refresh_token":"rt-cn","expiresAt":1798984803000},
+	  "1": {"uid":"u-gl","nickname":"国际号","domain":"www.workbuddy.ai","variant":"ai",
+	        "access_token":"tok-gl","refresh_token":"rt-gl","expiresAt":1821662423}
+	}`
+	if err := os.WriteFile(p, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	accs, err := readWBSwitchLedger(p)
+	if err != nil {
+		t.Fatalf("读取失败: %v", err)
+	}
+	if len(accs) != 2 {
+		t.Fatalf("账号数=%d want 2", len(accs))
+	}
+	byUID := map[string]autosyncAccount{}
+	for _, a := range accs {
+		byUID[a.UID] = a
+	}
+	if a := byUID["u-cn"]; a.Realm != "cn" || a.AccessToken != "tok-cn" || a.ExpiresAt != 1798984803 {
+		t.Fatalf("CN 号解析不对: %+v（expiresAt 应把毫秒归一成秒）", a)
+	}
+	if a := byUID["u-gl"]; a.Realm != "global" || a.AccessToken != "tok-gl" || a.ExpiresAt != 1821662423 {
+		t.Fatalf("国际号解析不对: %+v", a)
+	}
+}
+
+// TestReadWBSwitchLedgerArrayShape 账本顶层是数组（新版 wb-switch）时也要能读。
+// 回归的是实测踩到的坑：只认 {「0」:...} 对象形态，数组形态会静默读不到账号。
+func TestReadWBSwitchLedgerArrayShape(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "accounts.json")
+	raw := `[
+	  {"uid":"u1","nickname":"A","domain":"www.codebuddy.cn","variant":"cn",
+	   "access_token":"tok1","refresh_token":"rt1","expiresAt":1798984803000},
+	  {"uid":"u2","nickname":"B","domain":"www.workbuddy.ai","variant":"ai",
+	   "access_token":"tok2","refresh_token":"rt2","expiresAt":1821662423}
+	]`
+	if err := os.WriteFile(p, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	accs, err := readWBSwitchLedger(p)
+	if err != nil {
+		t.Fatalf("数组形态读取失败: %v", err)
+	}
+	if len(accs) != 2 {
+		t.Fatalf("账号数=%d want 2", len(accs))
+	}
+}

@@ -357,6 +357,9 @@ func Start(opts Options) (*Instance, error) {
 	// 通道口自身不挂管理面（channels.go 里 AdminEnabled=false），不需要这个回调。
 	baseCfg.ChannelStatus = runner.Status
 	h := server.NewHandler(baseCfg)
+	// 池级死模型表：主口与各出口口共用一份（号池 / 粘性 / 冷却都是共享的，这张表不能各持
+	// 一份，否则主口标死的模型在专用口照列）。必须在下方 Reconcile 之前交给 runner。
+	runner.ShareModelDead(h.SharedModelDead())
 	// zcode 额度收敛快照：先读回上次的结果（跨重启保留，避免重启后头几秒把整家 GLM
 	// 目录当「可用」列出去），再后台热一遍拿新值。见 server.LoadZCodeEntitled / WarmCredits。
 	server.SetZCodeEntitledPath(ZCodeEntitledJSONPath(cfg.StateFile))
@@ -376,6 +379,12 @@ func Start(opts Options) (*Instance, error) {
 	// features.model_catalog_refresh（默认 30m）周期重打，自动同步上游模型上下架。
 	go h.WarmCatalog()
 	go h.RefreshCatalogLoop(ctx, cfg.ModelCatalogRefreshDur)
+	// 本地登录态自动同步：被动监听 WorkBuddy 桌面端 / wb-switch 账本 / ZCode / Qoder
+	// 的本地登录数据，发现更新的凭证就验证后写进 auths/（由上面的 auths 监听热加载）。
+	// 不走 CLI 授权流——那条路的回调经常不落（上游长期返回 11217 login ing...）。
+	autoSync := server.NewAutosyncRunner(h, 0)
+	autoSync.Start()
+	cleanups.add(autoSync.Close)
 	// 输出配置一变（PUT /admin/output，含 channels 增删改）就调和一次监听器，幂等。
 	outputStore.OnChange(runner.Reconcile)
 	runner.Reconcile(outputStore.Get())

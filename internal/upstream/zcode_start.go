@@ -32,7 +32,9 @@ var zcodeStartMessagesURL = "https://zcode.z.ai/api/v1/zcode-plan/anthropic/v1/m
 
 const (
 	zcodeStartModel = "GLM-5.3-Flash"
-	zcodeStartUA    = "ZCode/3.16.3 ai-sdk/anthropic/3.0.81"
+	zcodeStartUA    = "ZCode/4.0.0 ai-sdk/provider-utils/4.0.27 runtime/node.js/24"
+	// zcodeStartAppVersion 与 UA 里的版本号必须一致，且 >= 4.0.0。
+	zcodeStartAppVersion = "4.0.0"
 )
 
 type zcodeStartPromptDoc struct {
@@ -80,7 +82,12 @@ func (c *Client) zcodeStartOn(a *auth.Auth, body []byte) bool {
 	if json.Unmarshal(body, &req) != nil {
 		return false
 	}
-	return strings.EqualFold(strings.TrimSpace(req.Model), "glm-5.3-flash")
+	// Start Plan 通道原先只放行 GLM-5.3-Flash（当时只验证过它）。2026-12-06 实测
+	// GLM-5.4 走同一条 zcode.z.ai Anthropic 端点也能通（官方三块 system + JWT 即可），
+	// 所以放宽到所有 glm 系列：账号有 zcode_jwt 且模型是 glm-* 就优先走 Start Plan。
+	// 非 glm（或没有 JWT）仍走 open.bigmodel.cn 的开放平台路径，行为不变。
+	m := strings.ToLower(strings.TrimSpace(req.Model))
+	return strings.HasPrefix(m, "glm-")
 }
 
 // zcodeStartDressBody OpenAI Chat -> ZCode Start Plan 的 Anthropic Messages。
@@ -187,10 +194,16 @@ func zcodeStartDressBody(body []byte, a *auth.Auth, meta ChatMeta) ([]byte, stri
 }
 
 func canonicalZCodeStartModel(s string) string {
-	if strings.EqualFold(strings.TrimSpace(s), zcodeStartModel) {
+	s = strings.TrimSpace(s)
+	if strings.EqualFold(s, zcodeStartModel) {
 		return zcodeStartModel
 	}
-	return strings.TrimSpace(s)
+	// 官方客户端的模型名一律大写：glm-5.4 → GLM-5.4。上游对大小写宽容，但统一
+	// 成官方写法便于日志比对，也避免某些模型别名只认大写（实测 2026-12-06）。
+	if strings.HasPrefix(strings.ToLower(s), "glm-") {
+		return strings.ToUpper(s)
+	}
+	return s
 }
 
 func zcodeCachedText(s string) map[string]any {
@@ -222,19 +235,17 @@ func zcodeStartEnvironment(model string) string {
 }
 
 func zcodeStartSessionID(a *auth.Auth, meta ChatMeta) string {
-	seed := "zcode-session-device\x00" + strings.TrimSpace(a.ZCodeDeviceMID())
+	// 官方客户端的 x-session-id / metadata.session_id 形状是 "session_" + 32 hex，
+	// 且对同一 device_mid 稳定（抓包实测它跨轮复用同一个值）。
+	// 原先这里返回裸 UUID，形状与官方不符。
+	seed := "zcode-session." + strings.TrimSpace(a.ZCodeDeviceMID())
 	if v := strings.TrimSpace(meta.ConversationID); v != "" {
-		seed = "zcode-session\x00" + v
+		seed = "zcode-session." + v
 	} else if v := strings.TrimSpace(meta.ConversationRequestID); v != "" {
-		seed = "zcode-session\x00" + v
+		seed = "zcode-session." + v
 	}
 	h := sha256.Sum256([]byte(seed))
-	var b [16]byte
-	copy(b[:], h[:16])
-	b[6] = (b[6] & 0x0f) | 0x40
-	b[8] = (b[8] & 0x3f) | 0x80
-	x := hex.EncodeToString(b[:])
-	return fmt.Sprintf("%s-%s-%s-%s-%s", x[:8], x[8:12], x[12:16], x[16:20], x[20:32])
+	return "session_" + hex.EncodeToString(h[:16])
 }
 
 func zcodeStartUserID(device, sid string) string {
@@ -493,7 +504,9 @@ func zcodeStartHeaders(req *http.Request, jwt, sid string) {
 	req.Header.Set("anthropic-version", "2023-06-01")
 	req.Header.Set("HTTP-Referer", "https://zcode.z.ai")
 	req.Header.Set("User-Agent", zcodeStartUA)
-	req.Header.Set("X-ZCode-App-Version", "3.16.3")
+	// 必须 >= 4.0.0：实测 3.16.3 会被服务端静默拒答（200 + 空流），
+	// 4.0.0 才正常出内容。见文件头注的版本矩阵。
+	req.Header.Set("X-ZCode-App-Version", zcodeStartAppVersion)
 	req.Header.Set("X-Title", "Z Code@cli")
 	req.Header.Set("X-Release-Channel", "production")
 	req.Header.Set("X-Client-Language", "zh-CN")
