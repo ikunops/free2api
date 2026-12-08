@@ -259,3 +259,38 @@ func TestAutosyncSkipsAccountRecentlyServingSuccessfully(t *testing.T) {
 		t.Fatal("不应写出凭证文件")
 	}
 }
+
+// TestAutosyncSkipsProbingRiskFlaggedAccount 已被上游 11140 风控标记的账号，autosync
+// 连探测都不做。回归 2026-12-08：某账号被标记后，每轮探测都再吃一次 11140，等于每
+// 30 秒往风控计数器上浇油，账号反复从 disabled 变回 disabled。
+func TestAutosyncSkipsProbingRiskFlaggedAccount(t *testing.T) {
+	dir := t.TempDir()
+	a := &auth.Auth{UID: "u1", AccessToken: "flagged-token", Domain: "www.workbuddy.ai", ExpiresAt: 1000000000}
+	p := testPoolWith(a)
+	p.Disable("u1", "account banned by upstream (11140 request illegal), re-login required")
+
+	// 上游：任何请求都回 11140（若被调用就说明探测发生了）。
+	probes := 0
+	up := &upstream.Client{
+		HTTP: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			probes++
+			return &http.Response{StatusCode: 403, Header: http.Header{"Content-Type": []string{"application/json"}},
+				Body: io.NopCloser(strings.NewReader(`{"code":11140,"msg":"request illegal"}`))}, nil
+		})},
+		ChatBaseCN: "https://fake.example", BillingBaseCN: "https://fake.example",
+		ChatBaseGlobal: "https://fake.example", BillingBaseGlobal: "https://fake.example",
+	}
+	h := NewHandler(Config{Pool: p, AuthDir: dir, Upstream: up})
+	r := newAutosyncRunner(h, 0)
+
+	r.syncOne("test", autosyncAccount{
+		UID: "u1", AccessToken: "new-token", Domain: "www.workbuddy.ai",
+		ExpiresAt: 2000000000, Producer: "workbuddy",
+	})
+	if probes != 0 {
+		t.Fatalf("对被 11140 标记的账号不应发起任何探测，实际 %d 次", probes)
+	}
+	if r.written != 0 {
+		t.Fatalf("written=%d，不应覆盖", r.written)
+	}
+}

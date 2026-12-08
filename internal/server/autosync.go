@@ -250,6 +250,20 @@ func (r *autosyncRunner) syncOne(kind string, a autosyncAccount) {
 	if a.UID == "" || a.AccessToken == "" {
 		return
 	}
+	// 已被上游 11140 风控标记的账号：**连探测都不做**。
+	//
+	// 为什么：探测本身就是一次真实 chat 请求。对已被标记的账号，每次探测都再吃一次
+	// 11140——等于每 30 秒往风控计数器上浇一次油，可能让标记一直不解除。2026-12-08
+	// 实测：某账号被标记后，autosync 每轮探测都触发 11140，日志 30 秒一条，账号反复
+	// 从 disabled 变回 disabled（手动 revive 也撑不过一轮）。
+	// 这类账号要等人工重新登录（换掉被标记的令牌）或上游自然解除，不归自动同步管。
+	if st, ok := r.h.cfg.Pool.Status(a.UID); ok && st.Disabled &&
+		strings.Contains(strings.ToLower(st.DisabledReason), "11140") {
+		r.mu.Lock()
+		r.skipped++
+		r.mu.Unlock()
+		return
+	}
 	// 池里该账号的现状（含 auths 文件里的令牌，用于比较是否真的更新了）。
 	cur := r.h.cfg.Pool.AuthByUID(a.UID)
 	if cur != nil {
@@ -269,7 +283,7 @@ func (r *autosyncRunner) syncOne(kind string, a autosyncAccount) {
 		//
 		// 为什么需要这条：上游的账号级风控（11140「账号存在异常行为」）是**按令牌**
 		// 判的——同一账号的两把令牌可能一把被标记、一把正常（2026-12-07 实测
-		// 027wuhan_do：desktop 快照的令牌打 chat 回 11140，而 wb-switch 那把正常）。
+		// 某账号：desktop 快照的令牌打 chat 回 11140，而 wb-switch 那把正常）。
 		// 而 billing / activity 这类接口两把都过，靠「验证令牌可用」根本分不出来，
 		// 探测用哪个模型也可能刚好避开风控触发条件。最可靠的信号是：池里当前这把
 		// 令牌**刚刚真实服务成功过**——那就没有任何理由拿别的去替换它。
