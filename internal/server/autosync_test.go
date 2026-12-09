@@ -195,3 +195,102 @@ func TestReadWBSwitchLedgerArrayShape(t *testing.T) {
 		t.Fatalf("账号数=%d want 2", len(accs))
 	}
 }
+
+// TestAutosyncRejectsTokenThatOnlyPassesBilling 回归 2026-12-07 的实测：
+// 某令牌能过 billing（UserResource 200）但打聊天被 11140 拒绝。只验 billing 的
+// 旧实现会判它可用并覆盖掉池里真正能用的令牌——必须两关都过才算可用。
+func TestAutosyncRejectsTokenThatOnlyPassesBilling(t *testing.T) {
+	dir := t.TempDir()
+	old := &auth.Auth{UID: "u1", AccessToken: "good-token", Domain: "www.workbuddy.ai", ExpiresAt: 1000000000}
+	p := testPoolWith(old)
+	// billing 对所有令牌 200；聊天只对 good-token 放行，其余回 11140。
+	up := &upstream.Client{
+		HTTP: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if strings.Contains(r.URL.Path, "chat") {
+				if r.Header.Get("Authorization") == "Bearer good-token" {
+					return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": []string{"text/event-stream"}},
+						Body: io.NopCloser(strings.NewReader("data: {\"choices\":[{\"delta\":{\"content\":\"x\"}}]}\n\n"))}, nil
+				}
+				return &http.Response{StatusCode: 403, Header: http.Header{"Content-Type": []string{"application/json"}},
+					Body: io.NopCloser(strings.NewReader(`{"code":11140,"msg":"request illegal"}`))}, nil
+			}
+			return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": []string{"application/json"}},
+				Body: io.NopCloser(strings.NewReader(`{"code":0,"data":{"accounts":[]}}`))}, nil
+		})},
+		ChatBaseCN: "https://fake.example", BillingBaseCN: "https://fake.example",
+		ChatBaseGlobal: "https://fake.example", BillingBaseGlobal: "https://fake.example",
+	}
+	h := NewHandler(Config{Pool: p, AuthDir: dir, Upstream: up})
+	r := newAutosyncRunner(h, 0)
+
+	r.syncOne("test", autosyncAccount{
+		UID: "u1", AccessToken: "billing-only-token", Domain: "www.workbuddy.ai",
+		ExpiresAt: 2000000000, Producer: "workbuddy",
+	})
+	if r.written != 0 {
+		t.Fatalf("written=%d，只过 billing、聊天被 11140 拒绝的令牌不应覆盖", r.written)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "workbuddy-u1.json")); err == nil {
+		t.Fatal("不应写出凭证文件")
+	}
+}
+
+// TestAutosyncSkipsAccountRecentlyServingSuccessfully 池里账号最近真实成功过 →
+// 不覆盖它的凭证。回归 2026-12-07：027wuhan_do 的 desktop 令牌能过 billing 和
+// activity，但打 chat 被 11140 拒；而池里 wb-switch 那把一直在正常服务。
+// 只靠"验证令牌可用"分不出这两把，必须看"池里这把是否刚服务成功过"。
+func TestAutosyncSkipsAccountRecentlyServingSuccessfully(t *testing.T) {
+	dir := t.TempDir()
+	a := &auth.Auth{UID: "u1", AccessToken: "working-token", Domain: "www.workbuddy.ai", ExpiresAt: 1000000000}
+	p := testPoolWith(a)
+	// 标记该账号刚成功过（池状态里的 LastSuccessTime）。
+	p.NoteSuccess("u1")
+	h := NewHandler(Config{Pool: p, AuthDir: dir, Upstream: autosyncTestUpstream(t, "new-token")})
+	r := newAutosyncRunner(h, 0)
+
+	r.syncOne("test", autosyncAccount{
+		UID: "u1", AccessToken: "new-token", Domain: "www.workbuddy.ai",
+		ExpiresAt: 2000000000, Producer: "workbuddy", // 更新且能过验证
+	})
+	if r.written != 0 {
+		t.Fatalf("written=%d，池里账号刚成功过时不应覆盖", r.written)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "workbuddy-u1.json")); err == nil {
+		t.Fatal("不应写出凭证文件")
+	}
+}
+
+// TestAutosyncSkipsProbingRiskFlaggedAccount 已被上游 11140 风控标记的账号，autosync
+// 连探测都不做。回归 2026-12-08：某账号被标记后，每轮探测都再吃一次 11140，等于每
+// 30 秒往风控计数器上浇油，账号反复从 disabled 变回 disabled。
+func TestAutosyncSkipsProbingRiskFlaggedAccount(t *testing.T) {
+	dir := t.TempDir()
+	a := &auth.Auth{UID: "u1", AccessToken: "flagged-token", Domain: "www.workbuddy.ai", ExpiresAt: 1000000000}
+	p := testPoolWith(a)
+	p.Disable("u1", "account banned by upstream (11140 request illegal), re-login required")
+
+	// 上游：任何请求都回 11140（若被调用就说明探测发生了）。
+	probes := 0
+	up := &upstream.Client{
+		HTTP: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			probes++
+			return &http.Response{StatusCode: 403, Header: http.Header{"Content-Type": []string{"application/json"}},
+				Body: io.NopCloser(strings.NewReader(`{"code":11140,"msg":"request illegal"}`))}, nil
+		})},
+		ChatBaseCN: "https://fake.example", BillingBaseCN: "https://fake.example",
+		ChatBaseGlobal: "https://fake.example", BillingBaseGlobal: "https://fake.example",
+	}
+	h := NewHandler(Config{Pool: p, AuthDir: dir, Upstream: up})
+	r := newAutosyncRunner(h, 0)
+
+	r.syncOne("test", autosyncAccount{
+		UID: "u1", AccessToken: "new-token", Domain: "www.workbuddy.ai",
+		ExpiresAt: 2000000000, Producer: "workbuddy",
+	})
+	if probes != 0 {
+		t.Fatalf("对被 11140 标记的账号不应发起任何探测，实际 %d 次", probes)
+	}
+	if r.written != 0 {
+		t.Fatalf("written=%d，不应覆盖", r.written)
+	}
+}

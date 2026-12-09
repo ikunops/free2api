@@ -23,6 +23,7 @@ package server
 // 每轮都刷日志；人工触发或进程重启后重新计数。
 
 import (
+	"context"
 	"encoding/json"
 	"log"
 	"os"
@@ -33,6 +34,7 @@ import (
 
 	"free2api/internal/auth"
 	"free2api/internal/source"
+	"free2api/internal/upstream"
 )
 
 const (
@@ -248,6 +250,20 @@ func (r *autosyncRunner) syncOne(kind string, a autosyncAccount) {
 	if a.UID == "" || a.AccessToken == "" {
 		return
 	}
+	// 已被上游 11140 风控标记的账号：**连探测都不做**。
+	//
+	// 为什么：探测本身就是一次真实 chat 请求。对已被标记的账号，每次探测都再吃一次
+	// 11140——等于每 30 秒往风控计数器上浇一次油，可能让标记一直不解除。2026-12-08
+	// 实测：某账号被标记后，autosync 每轮探测都触发 11140，日志 30 秒一条，账号反复
+	// 从 disabled 变回 disabled（手动 revive 也撑不过一轮）。
+	// 这类账号要等人工重新登录（换掉被标记的令牌）或上游自然解除，不归自动同步管。
+	if st, ok := r.h.cfg.Pool.Status(a.UID); ok && st.Disabled &&
+		strings.Contains(strings.ToLower(st.DisabledReason), "11140") {
+		r.mu.Lock()
+		r.skipped++
+		r.mu.Unlock()
+		return
+	}
 	// 池里该账号的现状（含 auths 文件里的令牌，用于比较是否真的更新了）。
 	cur := r.h.cfg.Pool.AuthByUID(a.UID)
 	if cur != nil {
@@ -255,12 +271,29 @@ func (r *autosyncRunner) syncOne(kind string, a autosyncAccount) {
 		if curTok == a.AccessToken {
 			return // 令牌一致，无需动作
 		}
-		// 令牌不同：只有当本地令牌的过期时间严格更晚时才覆盖。
+		// 令牌不同：只有当本地令牌的过期时间严格更晚时才考虑覆盖。
 		// 相等或更早说明池里的是更新的（可能是网关自己 refresh 过），不覆盖。
 		if a.ExpiresAt <= cur.ExpiresAtValue() {
 			r.mu.Lock()
 			r.skipped++
 			r.mu.Unlock()
+			return
+		}
+		// 池里这个账号最近真实成功过 → 说明当前凭证是好的，不覆盖。
+		//
+		// 为什么需要这条：上游的账号级风控（11140「账号存在异常行为」）是**按令牌**
+		// 判的——同一账号的两把令牌可能一把被标记、一把正常（2026-12-07 实测
+		// 某账号：desktop 快照的令牌打 chat 回 11140，而 wb-switch 那把正常）。
+		// 而 billing / activity 这类接口两把都过，靠「验证令牌可用」根本分不出来，
+		// 探测用哪个模型也可能刚好避开风控触发条件。最可靠的信号是：池里当前这把
+		// 令牌**刚刚真实服务成功过**——那就没有任何理由拿别的去替换它。
+		if st, ok := r.h.cfg.Pool.Status(a.UID); ok &&
+			!st.LastSuccessTime.IsZero() && time.Since(st.LastSuccessTime) < 24*time.Hour {
+			r.mu.Lock()
+			r.skipped++
+			r.mu.Unlock()
+			log.Printf("[autosync] %s 最近 %s 成功过（池里凭证正常），不覆盖",
+				labelOf(a), time.Since(st.LastSuccessTime).Truncate(time.Minute))
 			return
 		}
 	}
@@ -285,8 +318,15 @@ func (r *autosyncRunner) syncOne(kind string, a autosyncAccount) {
 		labelOf(a), kind, time.Unix(a.ExpiresAt, 0).Format("2006-01-02"))
 }
 
-// verify 用新令牌打一次上游轻量接口，确认它真的可用。
-// 只对 workbuddy 系来源做（zcode/qoder 的验证接口不同，先按来源放行）。
+// verify 用新令牌确认它真的可用：先 billing（便宜），再**真实聊天探测**（决定性）。
+//
+// 为什么必须验聊天：2026-12-07 实测 027wuhan_do 的 desktop 快照令牌能过 billing
+// （UserResource 200），但打 /v2/chat/completions 返回 403 code 11140「账号存在
+// 异常行为」——只看 billing 会把这种「能查余额但不能聊天」的令牌判成可用，覆盖掉
+// 池里真正能用的那把。这正是「更新就覆盖」策略下最危险的误判。
+//
+// 聊天探测用极小请求（max_tokens=1）且只关心「是否被上游拒绝」：能拿到任何 SSE
+// 帧或 2xx 即视为通过；401/403/11140 这类鉴权/风控拒绝才判失败。
 func (r *autosyncRunner) verify(kind string, a autosyncAccount) bool {
 	if a.Producer != "workbuddy" {
 		return true // 其它来源的验证另走各家的接口，暂不在这里做
@@ -295,9 +335,41 @@ func (r *autosyncRunner) verify(kind string, a autosyncAccount) bool {
 		return true // 测试形态无上游客户端，跳过验证
 	}
 	tmp := &auth.Auth{UID: a.UID, AccessToken: a.AccessToken, Domain: a.Domain, ExpiresAt: a.ExpiresAt}
+	// 第一关：余额接口（便宜、无副作用）。失败直接否决。
 	if _, err := r.h.cfg.Upstream.UserResource(tmp); err != nil {
 		return false
 	}
+	// 第二关：真实聊天探测（决定性）。只发 1 个 token，请求体最小。
+	return r.probeChat(tmp)
+}
+
+// probeChat 用该账号发一次极小聊天请求，判断上游是否接受。
+// 返回 false 仅当出现「鉴权/风控类拒绝」；网络抖动等不确定情况按通过处理
+// （宁可放过一次可疑覆盖，也不要在网络不好时把同步完全停掉）。
+func (r *autosyncRunner) probeChat(a *auth.Auth) bool {
+	if r.h.cfg.Upstream == nil {
+		return true
+	}
+	body := []byte(`{"model":"glm-5.3-flash","messages":[{"role":"user","content":"hi"}],"stream":true,"max_tokens":1}`)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	rc, status, respBody, err := r.h.cfg.Upstream.ChatStreamContext(ctx, a, body, "", upstream.ChatMeta{})
+	if rc != nil {
+		_ = rc.Close()
+	}
+	// 上游明确拒绝：401/403 或带 11140/12153 等业务码 → 令牌不可用。
+	// err 与 respBody 都要看：ChatStreamContext 对非 2xx 会把上游 body 包进 err
+	// （*upstream.Error），只查 respBody 会漏判——实测踩过（403/11140 被判成通过）。
+	hay := strings.ToLower(string(respBody))
+	if err != nil {
+		hay += " " + strings.ToLower(err.Error())
+	}
+	if strings.Contains(hay, "11140") || strings.Contains(hay, "12153") ||
+		strings.Contains(hay, "request illegal") || strings.Contains(hay, "restrict") ||
+		status == 401 || status == 403 {
+		return false
+	}
+	// 传输层错误（连不上 / 超时）：无法判定令牌好坏，按通过处理（不因网络问题阻断同步）。
 	return true
 }
 
