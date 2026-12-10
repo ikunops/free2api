@@ -425,6 +425,30 @@ func (h *Handler) healthz(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// accountsWithOwner 给 /status 的账号列表补 owner 字段（external / free）。
+// 管理页据此显示「这号归谁刷新」：external = wb-switch 负责，free = 网关自刷。
+func (h *Handler) accountsWithOwner() []map[string]any {
+	list := h.cfg.Pool.List()
+	out := make([]map[string]any, 0, len(list))
+	for _, st := range list {
+		raw, err := json.Marshal(st)
+		if err != nil {
+			continue
+		}
+		var m map[string]any
+		if json.Unmarshal(raw, &m) != nil {
+			continue
+		}
+		owner := "free"
+		if h.owner != nil && h.owner.ownerOf(st.UID) == ownerExternal {
+			owner = "external"
+		}
+		m["refresh_owner"] = owner
+		out = append(out, m)
+	}
+	return out
+}
+
 func (h *Handler) status(w http.ResponseWriter, r *http.Request) {
 	total, healthy, cooling, disabled, inFlightFull := h.cfg.Pool.CountsDetailed()
 	sticky := 0
@@ -442,7 +466,10 @@ func (h *Handler) status(w http.ResponseWriter, r *http.Request) {
 	// realm_totals 按域分组的计数汇总（双 realm 并存时运维一眼看到各域可用性）：
 	// 只新增字段，既有 total/healthy/cooling/disabled/in_flight_full 汇总键不变（零回归）。
 	writeJSON(w, http.StatusOK, map[string]any{
-		"accounts":        h.cfg.Pool.List(),
+// accounts：在 pool.Status 之上补 owner（刷新所有权，见 owner.go）。
+		// 不改 pool.Status 结构——那是持久化结构，加字段会污染 state.json。
+		"accounts":        h.accountsWithOwner(),
+
 		"producer_totals": h.producerTotalsView(),
 		"total":           total,
 		"healthy":         healthy,
