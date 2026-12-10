@@ -85,3 +85,30 @@ func TestProbeResponseShape(t *testing.T) {
 		}
 	}
 }
+
+// TestProbeSkipsNonWorkbuddy 非 workbuddy 系的账号不做 billing 体检（会假阴性）。
+// 回归：首版对所有 producer 都用 workbuddy 的 billing 接口，把 15 个号误判成失效。
+func TestProbeSkipsNonWorkbuddy(t *testing.T) {
+	p := testPoolWith(
+		func() *auth.Auth {
+			a := &auth.Auth{UID: "zc-1", AccessToken: "zcode-key", ExpiresAt: 9999999999}
+			a.SetProducer("zcode")
+			return a
+		}(),
+	)
+	h := NewHandler(Config{Pool: p, Upstream: probeUpstream(), AuthDir: t.TempDir(), AdminEnabled: true})
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("POST", "/admin/probe", strings.NewReader(`{}`)))
+	if rec.Code != 200 {
+		t.Fatalf("status=%d", rec.Code)
+	}
+	body := rec.Body.String()
+	if !strings.Contains(body, `"skipped"`) {
+		t.Errorf("响应应含 skipped 计数: %s", body)
+	}
+	// zcode 号不应被标成 credential_invalid
+	st, _ := p.Status("zc-1")
+	if st.CredentialInvalid {
+		t.Error("非 workbuddy 账号不应被 billing 体检标记失效")
+	}
+}

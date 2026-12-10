@@ -91,21 +91,23 @@ func (h *Handler) adminProbe(w http.ResponseWriter, r *http.Request) {
 	wg.Wait()
 
 	// 汇总
-	valid, invalid, unknown := 0, 0, 0
+	valid, invalid, unknown, skipped := 0, 0, 0, 0
 	for _, r := range results {
 		switch r.Verdict {
 		case "valid":
 			valid++
 		case "invalid":
 			invalid++
+		case "skipped":
+			skipped++
 		default:
 			unknown++
 		}
 	}
-	log.Printf("[probe] 体检完成：有效 %d / 失效 %d / 未知 %d（共 %d）", valid, invalid, unknown, len(results))
+	log.Printf("[probe] 体检完成：有效 %d / 失效 %d / 未知 %d / 跳过 %d（共 %d）", valid, invalid, unknown, skipped, len(results))
 	writeJSON(w, http.StatusOK, map[string]any{
 		"results": results,
-		"summary": map[string]int{"valid": valid, "invalid": invalid, "unknown": unknown, "total": len(results)},
+		"summary": map[string]int{"valid": valid, "invalid": invalid, "unknown": unknown, "skipped": skipped, "total": len(results)},
 	})
 }
 
@@ -120,6 +122,14 @@ func (h *Handler) probeOne(uid string) probeResult {
 	res.Nickname = acct.Nickname
 	if h.cfg.Upstream == nil {
 		res.Detail = "无上游客户端（测试形态）"
+		return res
+	}
+	// 只对 workbuddy 系做 billing 体检：其他 producer（zcode/opencode/kilo/qoder）
+	// 的上游与认证方式完全不同，用 workbuddy 的 billing 接口测必然 401（假阴性）。
+	// 它们的可用性由各自的真实请求路径判定，不归本接口管。
+	if prod := acct.Producer(); prod != "" && prod != "workbuddy" {
+		res.Verdict = "skipped"
+		res.Detail = "producer=" + prod + "：不走 workbuddy billing 体检"
 		return res
 	}
 
