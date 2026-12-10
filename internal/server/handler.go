@@ -246,6 +246,12 @@ func NewHandler(cfg Config) *Handler {
 		h.mux.HandleFunc("POST /admin/accounts/{uid}/revive", h.withAuth(h.adminAccountRevive))
 		// 手动刷新凭证：不必等到临近过期，强制向上游换一次 access_token。
 		h.mux.HandleFunc("POST /admin/accounts/{uid}/refresh", h.withAuth(h.adminAccountRefresh))
+		// 体检：实测每个账号的凭证是否被上游接受（401/403 → credential_invalid）。
+		// 与 refresh 的区别：refresh 是「换新令牌」，probe 是「只验不改」。
+		h.mux.HandleFunc("POST /admin/probe", h.withAuth(h.adminProbe))
+		// 凭证导出/导入（设备迁移）：导出包自包含，导入即可用。
+		h.mux.HandleFunc("GET /admin/export", h.withLocalOrAuth(h.adminExport))
+		h.mux.HandleFunc("POST /admin/import", h.withLocalOrAuth(h.adminImport))
 		// 浏览器登录（添加账号 / 重新登录）：start 建会话拿授权 URL，poll 轮询直到完成。
 		// 恢复本机登录态：GET 列出可找回的号，POST 用本机那份覆盖池里的失效凭证。
 		h.mux.HandleFunc("GET /admin/recover", h.withLocalOrAuth(h.adminRecover))

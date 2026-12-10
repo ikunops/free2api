@@ -1055,3 +1055,7 @@ func writeFlatAtomic(path string, f Flat) error {
 	}
 	return os.Rename(tmp, path)
 }
+
+// ParseFlatForExport 把任意形态的 auth 文件内容解析成统一扁平形（导出用）。
+// 与 parseOne 同口径（兼容嵌套形/扁平形），但导出到 server 包。
+func ParseFlatForExport(raw []byte) (Flat, error) { return parseOne(raw) }

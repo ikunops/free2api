@@ -69,6 +69,12 @@ type Status struct {
 	ModelCosts     []ModelCostStatus `json:"model_costs,omitempty"`
 	Disabled       bool              `json:"disabled"`
 	DisabledReason string            `json:"disabled_reason,omitempty"` // 仅 disabled 账号：禁用原因（运维可见）
+	// CredentialInvalid 体检判定「上游不认这把凭证」（401/403）。
+	// 与 Disabled 并列独立：disabled 是网关主动停用（可 revive），
+	// 这个是上游拒绝（只能重新登录）。由 POST /admin/probe 写入，
+	// 凭证实测有效时自动清除。零值也显式写出（运维口径）。
+	CredentialInvalid bool   `json:"credential_invalid"`
+	CredentialReason  string `json:"credential_reason,omitempty"`
 	// ManualDisabled 运维手动停用（issue #138/#118）——与 disabled **并列独立**，
 	// 叠加态分别透出不合并（面板据此区分「系统判定坏了」与「我主动摘的」，
 	// 两种可用操作不同：前者可 revive，后者该 enable）。
@@ -141,6 +147,9 @@ type entry struct {
 	until       time.Time // 冷却截止（即时冷却：CoolSoft 429 / CoolHard 余额耗尽）
 	disabled    bool
 	reason      string
+	// credentialInvalid 体检判定凭证失效（见 Status.CredentialInvalid）。
+	credentialInvalid bool
+	credentialReason  string
 	// manualDisabled 运维手动停用（issue #138/#118）：与 disabled 并列的独立状态位。
 	// 语义是「对话流量摘除」而非「账号冻结」——停用期间签到/token 保活/排程照常执行，
 	// 凭证与积分都是活的，只是不参与选号。与 disabled 各自独立清除，两位都清才回池。

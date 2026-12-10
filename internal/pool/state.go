@@ -22,6 +22,25 @@ func (p *Pool) Disable(uid, reason string) {
 	}
 }
 
+// SetCredentialInvalid 记录体检结果：凭证是否被上游拒绝（401/403）。
+// 与 Disable 并列独立——disabled 是网关主动停用（可 revive），
+// credentialInvalid 是上游不认这把凭证（只能重新登录）。
+// invalid=false 时清空原因（凭证恢复可用）。
+func (p *Pool) SetCredentialInvalid(uid string, invalid bool, reason string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	e, ok := p.byUID[uid]
+	if !ok {
+		return
+	}
+	if e.credentialInvalid == invalid && e.credentialReason == reason {
+		return // 无变化，不脏标记
+	}
+	e.credentialInvalid = invalid
+	e.credentialReason = reason
+	p.dirty.Store(true)
+}
+
 // NoteSessionDead 记录一次 ErrSessionDead（12153）——**不立即禁用**。
 // 旧行为一次 12153 即 Disable，但 12153 会被临时性触发（网络抖动/上游闪断/refresh
 // 竞态），一次失败就永久杀号会误杀健康账号（P0-1 侦察：13 个 disabled 号全部 refresh
@@ -706,6 +725,11 @@ func (p *Pool) statusOf(uid string, e *entry) Status {
 	if st.Disabled {
 		// 禁用账号透出禁用原因（运维看不到为什么死）。
 		st.DisabledReason = e.reason
+	}
+	// 体检判定的凭证失效（与 disabled 并列透出：一个「我停的」，一个「上游不认」）。
+	st.CredentialInvalid = e.credentialInvalid
+	if e.credentialInvalid {
+		st.CredentialReason = e.credentialReason
 	}
 	if st.ManualDisabled {
 		// 手动停用原因。与 DisabledReason 分开两个字段：叠加态下运维要能同时看到
