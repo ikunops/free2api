@@ -2271,7 +2271,8 @@ func (h *Handler) chatEndpoint(w http.ResponseWriter, r *http.Request, proto cha
 		heldUID = acct.UID
 
 		// token 临近过期 → 先 refresh（失败冷却换号）
-		if acct.NeedsRefresh(h.cfg.RefreshSkew) {
+		// refresh_disabled 时本实例不刷新（外部账号管理器负责），直接用现有令牌。
+		if !h.cfg.Upstream.RefreshDisabled && acct.NeedsRefresh(h.cfg.RefreshSkew) {
 			if err := h.cfg.Upstream.RefreshToken(acct); err != nil {
 				lastErr = err
 				var ue *upstream.Error

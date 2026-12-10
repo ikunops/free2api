@@ -358,6 +358,12 @@ const ModelEntitlementReason = "11158 model not allowed for account type"
 // 台账一眼能分清「后端没有」与「已下线」。pool.BlockModelClear 按 "11166" 前缀识别并清除。
 const ModelOfflineReason = "11166 model offline"
 
+
+// ErrRefreshDisabled RefreshDisabled 生效时的返回值：不是失败，是「本实例不刷新」。
+// 调用方据此跳过刷新分支，不把它计入账号错误（不罚号、不冷却）。
+var ErrRefreshDisabled = errors.New("token refresh disabled by config (external owner)")
+
+
 // IsModelBlocked 报告 body 是否是「该后端无此模型」的确定性答复（11102，及智谱
 // 同义的 1211「模型不存在」，以及 WorkBuddy 的 11166「模型已下线」）。
 //
@@ -858,6 +864,15 @@ type Client struct {
 	GatewayAPIKey string
 
 	GlobalEnabled bool
+
+	// RefreshDisabled 全局关闭 token 主动刷新（config upstream.refresh_disabled）。
+	// 为 true 时 RefreshToken() 直接返回 ErrRefreshDisabled，不发起任何上游请求。
+	//
+	// 为什么需要：网关与 wb-switch（或其它外部账号管理器）可能共用同一登录会话，
+	// 但各持一把**一次性** refresh_token。两边都刷新会互相作废，反复几次后上游
+	// 判定会话异常并整体吊销（实测 2026-12-09：三个号在同一秒被 12153 revoked）。
+	// 关掉网关侧刷新后，由外部管理器独占刷新，网关只通过 autosync 消费新令牌。
+	RefreshDisabled bool
 }
 
 // New 生产默认值。Transport 由 newTransport() 集中构造（连接层加固：禁 h2 /
@@ -1087,6 +1102,12 @@ const refreshTokenExpiresInMax = 10 * 365 * 24 * time.Hour
 //   - 写回前重新校验快照一致性：若锁外期间另一 goroutine 已完成刷新（refreshToken
 //     已变），本次结果直接采用（新 token 已生效），不再重复写回。
 func (c *Client) RefreshToken(a *auth.Auth) error {
+	// 全局关闭刷新（config upstream.refresh_disabled）：直接返回，不发起上游请求。
+	// 调用方（keepalive/checkin/请求前检查）把该错误当作「本次不刷新」处理即可——
+	// 令牌仍有效时照常使用，过期后由 autosync 从外部来源同步新令牌。
+	if c.RefreshDisabled {
+		return ErrRefreshDisabled
+	}
 	// Qoder 的 token 刷新端点与 workbuddy 完全不同（openapi + refresh_token body），
 	// 且 refresh token 是一次性的：成功必须 SaveAtomic 落盘（由调用方做）。
 	if a != nil && a.Producer() == ProducerQoder {

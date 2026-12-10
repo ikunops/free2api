@@ -188,6 +188,12 @@ func Start(opts Options) (*Instance, error) {
 		realIPDialDescription(upstream.RealIPDialPolicy()))
 
 	up := upstream.New()
+	// token 主动刷新总开关：与外部账号管理器（wb-switch）共用会话时必须关闭，
+	// 否则两边各刷一次、互相作废 refresh_token，上游会吊销整个会话。
+	up.RefreshDisabled = cfg.Upstream.RefreshDisabled
+	if up.RefreshDisabled {
+		log.Printf("token 主动刷新已禁用（upstream.refresh_disabled=true）：只消费 autosync 同步来的令牌")
+	}
 	up.GatewayBase = gatewayBaseURL(cfg.Listen)
 	up.GatewayAPIKey = cfg.APIKey
 	// 短 RPC 总时长上限（refresh/checkin/balance/FetchModels），语义不变。
