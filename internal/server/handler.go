@@ -23,6 +23,7 @@ import (
 	"free2api/internal/prompt"
 	"free2api/internal/responses"
 	"free2api/internal/session"
+	"free2api/internal/source"
 	"free2api/internal/upstream"
 	"free2api/internal/webui"
 )
@@ -174,6 +175,9 @@ type Handler struct {
 	// modelDead 池级死模型负缓存（modeldead.go）：上游权威答复「无此模型」的
 	// 模型从目录与路由剔除，TTL 到期自动复测。落盘持久，重启不丢。
 	modelDead *ModelDeadList
+	// owner 刷新所有权判定（owner.go）：账本里有该号 → external（网关不刷），
+	// 否则 free（网关自刷）。运行时动态判定，不落盘到凭证文件。
+	owner *ownerResolver
 }
 
 // creditsPrewarmDelay：启动后多久在后台预热一次余额。生产固定 3s（让监听先就绪）。
@@ -210,6 +214,15 @@ func NewHandler(cfg Config) *Handler {
 	} else {
 		h.modelDead = newModelDeadList(filepath.Join(filepath.Dir(authDir), "data", "modeldead.json"))
 	}
+	// 刷新所有权：读 wb-switch 账本判定哪些号由外部管理器负责刷新。
+	// 账本路径走配置覆盖（cfg.WBLedgerPath）或默认 ~/.wb-switch/accounts.json。
+	ledgerPath := cfg.WBLedgerPath
+	h.owner = newOwnerResolver(func() ([]autosyncAccount, error) {
+		if ledgerPath == "" {
+			ledgerPath = source.DefaultWBSwitchPath()
+		}
+		return readWBSwitchLedger(ledgerPath)
+	})
 	h.mux.HandleFunc("POST /v1/chat/completions", h.withAuth(h.chatCompletions))
 	// Responses 出口：Codex 等只认 wire_api="responses" 的客户端直连本进程，
 	// 不再需要外挂一个协议翻译进程（见 sink.go / internal/responses）。
@@ -2271,8 +2284,10 @@ func (h *Handler) chatEndpoint(w http.ResponseWriter, r *http.Request, proto cha
 		heldUID = acct.UID
 
 		// token 临近过期 → 先 refresh（失败冷却换号）
-		// refresh_disabled 时本实例不刷新（外部账号管理器负责），直接用现有令牌。
-		if !h.cfg.Upstream.RefreshDisabled && acct.NeedsRefresh(h.cfg.RefreshSkew) {
+		// refresh_disabled 或该号归外部管理器（owner=external）时不刷新，直接用现有令牌。
+		// owner 判定见 owner.go：账本里有这个号 → 由 wb-switch 刷新，网关抢着刷会互踢。
+		if !h.cfg.Upstream.RefreshDisabled && h.owner.ownerOf(acct.UID) == ownerFree &&
+			acct.NeedsRefresh(h.cfg.RefreshSkew) {
 			if err := h.cfg.Upstream.RefreshToken(acct); err != nil {
 				lastErr = err
 				var ue *upstream.Error

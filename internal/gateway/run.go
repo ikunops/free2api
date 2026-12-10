@@ -363,6 +363,9 @@ func Start(opts Options) (*Instance, error) {
 	// 通道口自身不挂管理面（channels.go 里 AdminEnabled=false），不需要这个回调。
 	baseCfg.ChannelStatus = runner.Status
 	h := server.NewHandler(baseCfg)
+	// 把 handler 的刷新所有权判定接到 scheduler：账本里有该号（owner=external）时，
+	// 签到/保活都不刷新，避免与 wb-switch 各刷一次、互相作废 refresh_token。
+	sch.SetShouldRefresh(h.ShouldRefreshToken)
 	// 池级死模型表：主口与各出口口共用一份（号池 / 粘性 / 冷却都是共享的，这张表不能各持
 	// 一份，否则主口标死的模型在专用口照列）。必须在下方 Reconcile 之前交给 runner。
 	runner.ShareModelDead(h.SharedModelDead())

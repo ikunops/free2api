@@ -22,6 +22,10 @@ import (
 // 与引入开关前的行为逐字一致（老调用方/老测试无需改动）。
 type Config struct {
 	Pool           *pool.Pool
+	// ShouldRefresh 该账号是否允许本实例刷新 token（nil = 全部允许）。
+	// 由 gateway 注入：账本里有该号（owner=external）时返回 false，
+	// 避免与 wb-switch 各刷一次、互相作废 refresh_token（详见 server/owner.go）。
+	ShouldRefresh func(uid string) bool
 	Upstream       *upstream.Client
 	CheckinHours   []int // 默认 [9, 21]
 	TravelHours    []int // 默认 [9,21]：一趟派出 + 一趟领奖闭环
@@ -383,7 +387,8 @@ func (s *Scheduler) CheckinAll() ([]CheckinOutcome, error) {
 			continue
 		}
 		// 停机跨过 token 有效期（关机过夜/容器长期停跑）时先补一次刷新，否则签到必然 401 白跑。
-		if a.NeedsRefresh(checkinRefreshSkew) {
+		// refresh_disabled / owner=external 时跳过（外部负责刷新）。
+		if s.shouldRefresh(st.UID) && a.NeedsRefresh(checkinRefreshSkew) {
 			if err := s.cfg.Upstream.RefreshToken(a); err != nil {
 				log.Printf("checkin %s refresh: %v", logfmt.Label(st.UID, st.Nickname), err)
 				var ue *upstream.Error
@@ -764,6 +769,22 @@ func (s *Scheduler) markRewardClaimed(uid string) {
 	s.rewardClaimed[uid] = travelDay(time.Now())
 }
 
+// SetShouldRefresh 注入刷新权限判定（gateway 在主 handler 建好后调用）。
+// 传 nil 等价于全部允许。
+func (s *Scheduler) SetShouldRefresh(f func(uid string) bool) { s.cfg.ShouldRefresh = f }
+
+// shouldRefresh 该账号是否允许本实例刷新 token。
+// 两个否决条件：全局 refresh_disabled，或 gateway 注入的 ShouldRefresh 说「这号归外部」。
+func (s *Scheduler) shouldRefresh(uid string) bool {
+	if s.cfg.Upstream != nil && s.cfg.Upstream.RefreshDisabled {
+		return false
+	}
+	if s.cfg.ShouldRefresh != nil && !s.cfg.ShouldRefresh(uid) {
+		return false
+	}
+	return true
+}
+
 // RunKeepaliveNow 立即对所有账号刷新 token；session 死亡的自动禁用。
 // 12153 禁用走 Pool.NoteSessionDead 的**连续计数**语义：一次刷新失败不再立即杀号，
 // 连续 sessionDeadThreshold 次（3 次）才禁用（P0-1：13 个 disabled 号全是历史误判）。
@@ -779,6 +800,9 @@ func (s *Scheduler) RunKeepaliveNow() {
 		}
 		if s.cfg.Upstream.RefreshDisabled {
 			continue // 本实例不刷新（外部账号管理器负责）
+		}
+		if !s.shouldRefresh(st.UID) {
+			continue // 本实例不刷新（refresh_disabled 或该号归外部管理器）
 		}
 		if err := s.cfg.Upstream.RefreshToken(a); err != nil {
 			log.Printf("keepalive %s: %v", logfmt.Label(st.UID, st.Nickname), err)
