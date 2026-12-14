@@ -1267,6 +1267,93 @@ func TestModelsDynamicFetchFailEmpty(t *testing.T) {
 	}
 }
 
+func TestModelsDynamicRetriesNextAccountOnFetchFailure(t *testing.T) {
+	resetModelsCache()
+	t.Cleanup(resetModelsCache)
+
+	var mu sync.Mutex
+	seen := map[string]bool{}
+	up := newFakeUpstream(t, func(authz string) (int, string, bool) {
+		mu.Lock()
+		seen[authz] = true
+		mu.Unlock()
+		if authz == "Bearer at-bad" {
+			return 401, `{"code":401,"msg":"token expired"}`, false
+		}
+		return 200, `{"code":0,"data":{"models":[{"id":"dyn-model-a"}]}}`, false
+	})
+	p := testPoolWith(
+		&auth.Auth{UID: "u-bad", AccessToken: "at-bad", ExpiresAt: 9999999999},
+		&auth.Auth{UID: "u-good", AccessToken: "at-good", ExpiresAt: 9999999999},
+	)
+	p.SetCredits("u-bad", 5000)
+	h := NewHandler(Config{Pool: p, Upstream: up})
+
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("GET", "/v1/models", nil))
+	if rec.Code != 200 {
+		t.Fatalf("code=%d", rec.Code)
+	}
+	var resp map[string]any
+	json.Unmarshal(rec.Body.Bytes(), &resp)
+	data := resp["data"].([]any)
+	if len(data) != 1 || data[0].(map[string]any)["id"] != "cn:dyn-model-a" {
+		t.Fatalf("want retry to yield 1 model, got %v", data)
+	}
+
+	mu.Lock()
+	badTried, goodTried := seen["Bearer at-bad"], seen["Bearer at-good"]
+	mu.Unlock()
+	if !badTried || !goodTried {
+		t.Fatalf("want both accounts tried, got bad=%v good=%v", badTried, goodTried)
+	}
+	dynamicModelsCache.RLock()
+	lastFail := dynamicModelsCache.lastFail
+	dynamicModelsCache.RUnlock()
+	if !lastFail.IsZero() {
+		t.Fatalf("successful retry must clear lastFail, got %v", lastFail)
+	}
+}
+
+func TestModelsDynamicFailureKeepsStaleList(t *testing.T) {
+	resetModelsCache()
+	t.Cleanup(resetModelsCache)
+
+	var fail atomic.Bool
+	up := newFakeUpstream(t, func(authz string) (int, string, bool) {
+		if fail.Load() {
+			return 500, `boom`, false
+		}
+		return 200, `{"code":0,"data":{"models":[{"id":"dyn-model-a"}]}}`, false
+	})
+	h := NewHandler(Config{
+		Pool:     testPoolWith(&auth.Auth{UID: "u1", AccessToken: "at1", ExpiresAt: 9999999999}),
+		Upstream: up,
+	})
+
+	h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/v1/models", nil))
+
+	fail.Store(true)
+	dynamicModelsCache.Lock()
+	dynamicModelsCache.fetched = time.Time{}
+	dynamicModelsCache.Unlock()
+
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("GET", "/v1/models", nil))
+	var resp map[string]any
+	json.Unmarshal(rec.Body.Bytes(), &resp)
+	data := resp["data"].([]any)
+	if len(data) != 1 || data[0].(map[string]any)["id"] != "cn:dyn-model-a" {
+		t.Fatalf("failure should keep stale model list, got %v", data)
+	}
+	dynamicModelsCache.RLock()
+	lastFail := dynamicModelsCache.lastFail
+	dynamicModelsCache.RUnlock()
+	if lastFail.IsZero() {
+		t.Fatal("failure should set lastFail")
+	}
+}
+
 // TestModelsFetchFailureDoesNotPenalizeAccount models 拉取失败与 chat 熔断解耦
 // （P1-6/发现 6）：/v1/models 的动态拉取失败（Billing/Models 端点网络抖动）不喂
 // NoteError——该熔断器保护的是 chat 选号，models 拉取失败 ≠ 账号 chat 不可用，

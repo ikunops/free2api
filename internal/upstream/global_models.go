@@ -75,7 +75,7 @@ var globalModelsProbePaths = []string{
 // FetchGlobalModels 探测 global 账号的模型名目录并返回模型名列表（含 context 无关、无倍率）。
 //
 // 纯动态：成功返回探测结果（去重），缓存 1h；失败（家族端点全非 2xx / 解析失败 /
-// 空列表）记 5min 负缓存，返回 nil（无静态回落）。缓存/负缓存命中：直接返回，零上游调用。
+// 空列表）记 5min 负缓存，有上一轮名单则继续返回，冷启动才返回 nil（无静态回落）。缓存/负缓存命中：直接返回，零上游调用。
 //
 // 调用方负责：仅在有 global 账号时调用（无则不探测）；GlobalEnabled 关闭时（逃生门）
 // 不得调用——本方法由 globalOn(a) 内部兜底，若账号因开关回落 cn 则返回 nil。
@@ -121,7 +121,7 @@ func (c *Client) InvalidateGlobalModelsCache() {
 }
 
 // fetchGlobalModelsOnce 单次探测决策（缓存命中/负缓存/触发探测），返回 (names, infos)。
-// 纯动态：成功 = 探测结果去重（不与任何静态名单合并）；一切失败 = nil（不回落静态）。
+// 纯动态：成功 = 探测结果去重（不与任何静态名单合并）；失败 = 上一轮名单（冷启动 nil）。
 // infos 仅对象形态成功探测时非 nil。
 func (c *Client) fetchGlobalModelsOnce(a *auth.Auth) (names []string, infos []ModelInfo) {
 	if !c.globalOn(a) {
@@ -136,21 +136,20 @@ func (c *Client) fetchGlobalModelsOnce(a *auth.Auth) (names []string, infos []Mo
 		return names, infos
 	}
 	if !c.globalModels.lastFail.IsZero() && time.Since(c.globalModels.lastFail) < globalModelsFailCooldown {
-		// 负缓存冷却期内：避免反复打上游，直接按失败处理（无静态回落）。
+		names, infos := c.globalModels.names, c.globalModels.infos
 		c.globalModels.Unlock()
-		return nil, nil
+		return names, infos
 	}
 	c.globalModels.Unlock()
 
 	names, infos, efforts, defaults, err := c.probeGlobalModels(a)
 	if err != nil || len(names) == 0 {
-		// 探测失败：负缓存 + 返回 nil（effort 桶不写，prepareBody 走 globalEffortMap 静态兜底）。
+		// 探测失败：负缓存 + 保留并返回上一轮名单（冷启动无旧数据 = nil）。
 		c.globalModels.Lock()
 		c.globalModels.lastFail = time.Now()
-		c.globalModels.names = nil
-		c.globalModels.infos = nil
+		staleNames, staleInfos := c.globalModels.names, c.globalModels.infos
 		c.globalModels.Unlock()
-		return nil, nil
+		return staleNames, staleInfos
 	}
 	// global 域 effort 能力：探测下发的 supportedEfforts/defaultEffort 权威写入 global 桶
 	// （raw remote，不并入静态表——静态兜底在 prepareBody 的 globalEffortMap 与

@@ -22,6 +22,8 @@ func staleTwo() []upstream.ModelInfo {
 // 四个缓存（workbuddy CN / zcode / opencode / kilo）同构，这里逐一钉住：
 // 有旧数据 → 回旧数据；没有旧数据（冷启动就失败）→ 仍是空，行为不变。
 func TestCatalogFailCooldownKeepsStaleList(t *testing.T) {
+	resetModelsCache()
+	t.Cleanup(resetModelsCache)
 	h := &Handler{}
 	cooldownStarted := time.Now()
 
