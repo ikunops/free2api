@@ -1,0 +1,58 @@
+Free2API Commercial License
+
+Copyright (C) 2026 ikunops
+
+This file is a commercial licensing notice, not a grant of a commercial
+license. Free2API is available under the GNU Affero General Public License
+v3.0 only (AGPL-3.0-only, see LICENSE). A separate commercial license is
+available for organizations that cannot or do not want to comply with the
+AGPL-3.0-only obligations.
+
+COMMERCIAL LICENSE ENQUIRIES
+
+  Contact: 308492886@qq.com
+
+A commercial license is granted only by a separate written agreement
+signed by the copyright holder. Until such an agreement is signed, your
+rights to use, modify, or distribute Free2API are governed solely by the
+AGPL-3.0-only (or by another license you have received in writing from the
+copyright holder). This notice does not itself grant any commercial
+rights, and does not modify the AGPL-3.0-only.
+
+TYPICAL COMMERCIAL USE CASES
+
+A commercial license can be negotiated for use cases such as:
+
+  - embedding Free2API in a proprietary product;
+  - distributing modified versions without AGPL source-code obligations;
+  - operating a modified version as a network service without the AGPL
+    section 13 offer of Corresponding Source;
+  - internal business deployment under terms incompatible with AGPL;
+  - OEM, reseller, or managed-service arrangements.
+
+SCOPE OF A COMMERCIAL AGREEMENT
+
+The scope, fees, term, territory, support, updates, warranties, liability
+limits, and any trademark or branding rights are set only by the signed
+commercial agreement. No support, warranty, update, or indemnity is
+provided unless expressly stated in that agreement.
+
+WHAT THIS LICENSE DOES NOT COVER
+
+A commercial license for Free2API does not grant:
+
+  - any right to CodeBuddy, WorkBuddy, or any other third-party service,
+    API, account, or trademark;
+  - any right to use another party's account credentials;
+  - any right to upstream WorkBuddy2API code beyond the MIT rights in
+    NOTICE;
+  - any right to third-party components that carry their own licenses.
+
+Users remain responsible for complying with the terms of any upstream
+service they access and with applicable law.
+
+AGPL REMAINS AVAILABLE
+
+If you can comply with the AGPL-3.0-only, you may use Free2API under that
+license without purchasing a commercial license. The AGPL text is in
+LICENSE. The upstream MIT notice and attribution are in NOTICE.
