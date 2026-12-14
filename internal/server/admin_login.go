@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"free2api/internal/auth"
+	"free2api/internal/source"
 )
 
 // ───────────────────────── 浏览器登录流程（添加账号 / 重新登录）─────────────────────────
@@ -246,17 +247,23 @@ func (h *Handler) adminLoginPoll(w http.ResponseWriter, r *http.Request) {
 
 	// 写凭证文件（与导入同构：扁平形，LoadDir 能直接读）
 	expiresAt := time.Now().Add(time.Duration(tok.ExpiresIn) * time.Second).Unix()
-	file := map[string]any{
-		"access_token":  tok.AccessToken,
-		"refresh_token": tok.RefreshToken,
-		"expires_at":    expiresAt,
-		"domain":        tok.Domain,
-		"realm":         auth.ResolveRealm(sess.Realm, tok.Domain),
-		"uid":           acct.UID,
-		"enterprise_id": acct.EnterpriseID,
-		"nickname":      acct.Nickname,
-		"producer":      "workbuddy",
-		"note":          sess.Note,
+	realm := auth.ResolveRealm(sess.Realm, tok.Domain)
+	file := struct {
+		source.Flat
+		Note string `json:"note,omitempty"`
+	}{
+		Flat: source.Flat{
+			AccessToken:  tok.AccessToken,
+			RefreshToken: tok.RefreshToken,
+			ExpiresAt:    expiresAt,
+			Domain:       tok.Domain,
+			Realm:        realm,
+			UID:          acct.UID,
+			EnterpriseID: acct.EnterpriseID,
+			Nickname:     acct.Nickname,
+			Producer:     "workbuddy",
+		},
+		Note: sess.Note,
 	}
 	dir := h.cfg.AuthDir
 	if dir == "" {
@@ -269,7 +276,7 @@ func (h *Handler) adminLoginPoll(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"status": "error", "error": sess.Err})
 		return
 	}
-	path := filepath.Join(dir, "workbuddy-"+acct.UID+".json")
+	path := filepath.Join(dir, source.AuthFileName(acct.UID))
 	raw, _ := json.MarshalIndent(file, "", "  ")
 	if err := os.WriteFile(path, raw, 0o600); err != nil {
 		sess.Err = "写凭证文件失败：" + err.Error()
@@ -279,7 +286,7 @@ func (h *Handler) adminLoginPoll(w http.ResponseWriter, r *http.Request) {
 	// 让号池立刻认到这个号（热加载，与 /admin/sources/import 同口径）
 	h.cfg.Pool.RescanAuthDir(dir)
 	sess.Done = true
-	sess.Account = map[string]any{"uid": acct.UID, "nickname": acct.Nickname, "realm": file["realm"]}
+	sess.Account = map[string]any{"uid": acct.UID, "nickname": acct.Nickname, "realm": realm}
 	writeJSON(w, http.StatusOK, map[string]any{"status": "done", "account": sess.Account})
 }
 

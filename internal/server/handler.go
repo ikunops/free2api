@@ -520,8 +520,9 @@ var dynamicModelsCache struct {
 }
 
 const (
-	dynamicModelsTTL        = time.Hour
-	modelsFetchFailCooldown = 5 * time.Minute
+	dynamicModelsTTL         = time.Hour
+	dynamicModelsMaxAttempts = 8
+	modelsFetchFailCooldown  = 5 * time.Minute
 )
 
 // models 返回模型列表：纯动态（缓存 1h），失败/无号返回空列表（无静态兜底）。
@@ -1597,8 +1598,9 @@ func (h *Handler) fetchZCodeCatalog() []upstream.ModelInfo {
 	log.Printf("WARN: [server] zcode 模型目录拉取失败（已试 %d 个号）：%v", attempts, lastErr)
 	zcodeCatalogCache.Lock()
 	zcodeCatalogCache.lastFail = time.Now()
+	out := zcodeCatalogCache.infos
 	zcodeCatalogCache.Unlock()
-	return nil
+	return out
 }
 
 // opencodeCatalogCache OpenCode（Zen）上游模型目录缓存：1h TTL + 5min 负缓存，
@@ -1670,8 +1672,9 @@ func (h *Handler) fetchOpenCodeCatalog() []upstream.ModelInfo {
 	log.Printf("WARN: [server] opencode 模型目录拉取失败（已试 %d 个号）：%v", attempts, lastErr)
 	opencodeCatalogCache.Lock()
 	opencodeCatalogCache.lastFail = time.Now()
+	out := opencodeCatalogCache.infos
 	opencodeCatalogCache.Unlock()
-	return nil
+	return out
 }
 
 // kiloCatalogCache Kilo 上游免费模型目录缓存：1h TTL + 5min 负缓存，与
@@ -1741,8 +1744,9 @@ func (h *Handler) fetchKiloCatalog() []upstream.ModelInfo {
 	log.Printf("WARN: [server] kilo 模型目录拉取失败（已试 %d 个号）：%v", attempts, lastErr)
 	kiloCatalogCache.Lock()
 	kiloCatalogCache.lastFail = time.Now()
+	out := kiloCatalogCache.infos
 	kiloCatalogCache.Unlock()
-	return nil
+	return out
 }
 
 // qoderCatalogCache Qoder 模型目录缓存：1h TTL + 5min 负缓存，与 zcode/opencode/kilo
@@ -1807,8 +1811,9 @@ func (h *Handler) fetchQoderCatalog() []upstream.ModelInfo {
 	log.Printf("WARN: [server] qoder 模型目录拉取失败（已试 %d 个号）：%v", attempts, lastErr)
 	qoderCatalogCache.Lock()
 	qoderCatalogCache.lastFail = time.Now()
+	out := qoderCatalogCache.infos
 	qoderCatalogCache.Unlock()
-	return nil
+	return out
 }
 
 // modelOwner 推断某裸模型名该走哪家上游。返回 "" = 不唯一/不确定，按 workbuddy。
@@ -1905,8 +1910,8 @@ func containsFreeModel(infos []upstream.ModelInfo, id string) bool {
 }
 
 // fetchDynamicModels 从池中任一健康 CN 账号拉模型列表（含 contextWindow/maxTokens），缓存 1h。
-// 拉取失败记录时间戳进入 5min 负缓存，冷却期内直接返回 nil（纯动态，无静态表兜底），
-// 避免反复打上游。
+// 单号失败会换下一个 workbuddy CN 号重试；全部失败才记 5min 负缓存，并继续返回上一轮名单
+// （冷启动无旧名单才为空，纯动态，无静态表兜底），避免一次坏号/抖动清空整家目录。
 // 只从 (producer=workbuddy, realm=CN) 的账号拉取：全局账号的模型列表未必与 CN 一致，
 // 动态模型表只服务 CN 前缀（global 走独立探测）；zcode 号另有独立目录（fetchZCodeCatalog）。
 func (h *Handler) fetchDynamicModels() []upstream.ModelInfo {
@@ -1929,27 +1934,44 @@ func (h *Handler) fetchDynamicModels() []upstream.ModelInfo {
 
 	// producer 维度必须一起过滤（见 fetchGlobalModels 同名注释）：zcode 号的
 	// realm 也是 cn，只按 realm 选会把「智谱凭据」拿去打 workbuddy 的 /v3/config。
-	acct := h.cfg.Pool.PickExcludingForProducerRealm(nil, "", "workbuddy", "cn")
-	if acct == nil {
+	tried := map[string]bool{}
+	var lastErr error
+	attempts := 0
+	for attempts < dynamicModelsMaxAttempts {
+		acct := h.cfg.Pool.PickExcludingForProducerRealm(tried, "", "workbuddy", "cn")
+		if acct == nil {
+			break
+		}
+		attempts++
+		tried[acct.UID] = true
+		infos, err := h.cfg.Upstream.FetchModels(acct)
+		if err == nil && len(infos) > 0 {
+			dynamicModelsCache.Lock()
+			dynamicModelsCache.ids = infos
+			dynamicModelsCache.fetched = time.Now()
+			dynamicModelsCache.lastFail = time.Time{}
+			dynamicModelsCache.Unlock()
+			return infos
+		}
+		if err != nil {
+			lastErr = err
+		} else {
+			lastErr = fmt.Errorf("上游返回空清单")
+		}
+	}
+	if attempts == 0 {
 		// 没有 CN 号 = 这家还没接进来，不写失败缓存（与 fetchZCodeCatalog 同口径）。
 		return nil
 	}
-	infos, err := h.cfg.Upstream.FetchModels(acct)
-	if err != nil || len(infos) == 0 {
-		// 拉取失败只进负缓存（5min lastFail），不 NoteError（P1-6/发现 6）：
-		// NoteError 喂的是 chat 熔断器，models 端点偶发 5xx 跨界惩罚 chat 通道
-		// 健康的账号；models 拉取失败 ≠ 账号 chat 不可用。
-		dynamicModelsCache.Lock()
-		dynamicModelsCache.lastFail = time.Now()
-		dynamicModelsCache.Unlock()
-		return nil
-	}
+	// 拉取失败只进负缓存（5min lastFail），不 NoteError（P1-6/发现 6）：
+	// NoteError 喂的是 chat 熔断器，models 端点偶发 5xx 跨界惩罚 chat 通道
+	// 健康的账号；models 拉取失败 ≠ 账号 chat 不可用。
+	log.Printf("WARN: [server] CN 模型目录拉取失败（已试 %d 个号）：%v", attempts, lastErr)
 	dynamicModelsCache.Lock()
-	dynamicModelsCache.ids = infos
-	dynamicModelsCache.fetched = time.Now()
-	dynamicModelsCache.lastFail = time.Time{} // 成功则清空负缓存
+	dynamicModelsCache.lastFail = time.Now()
+	out := dynamicModelsCache.ids
 	dynamicModelsCache.Unlock()
-	return infos
+	return out
 }
 
 func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {

@@ -7,6 +7,7 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"free2api/internal/auth"
@@ -174,6 +175,43 @@ func TestFetchGlobalModelsNegativeCache(t *testing.T) {
 	}
 	if len(first) != 0 || len(second) != 0 {
 		t.Errorf("negative-cache results should be empty (no static fallback): %v %v", first, second)
+	}
+}
+
+func TestFetchGlobalModelsFailureKeepsStale(t *testing.T) {
+	auth.SetGlobalEnabled(true)
+	t.Cleanup(func() { auth.SetGlobalEnabled(true) })
+
+	var fail atomic.Bool
+	var calls []string
+	srv := globalModelsSrv(t, &calls, nil, func(path string) (int, string) {
+		if fail.Load() {
+			return 500, `{"code":500,"msg":"boom"}`
+		}
+		return 200, modelsResp("gpt-5.4")
+	})
+	defer srv.Close()
+
+	c := globalModelsClient(t, srv)
+	first := c.FetchGlobalModels(globalAcct())
+	if len(first) != 1 || first[0] != "gpt-5.4" {
+		t.Fatalf("first fetch=%v want [gpt-5.4]", first)
+	}
+
+	c.InvalidateGlobalModelsCache()
+	fail.Store(true)
+	second := c.FetchGlobalModels(globalAcct())
+	if len(second) != 1 || second[0] != "gpt-5.4" {
+		t.Fatalf("failure should return stale list, got %v", second)
+	}
+
+	before := len(calls)
+	third := c.FetchGlobalModels(globalAcct())
+	if len(third) != 1 || third[0] != "gpt-5.4" {
+		t.Fatalf("cooldown should return stale list, got %v", third)
+	}
+	if len(calls) != before {
+		t.Fatalf("cooldown probe calls=%d want %d", len(calls), before)
 	}
 }
 
