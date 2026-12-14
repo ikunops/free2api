@@ -606,6 +606,8 @@ type WorkBuddyDesktopResult struct {
 	KeyIDs []string
 	// Skipped 读到了文件但取不出凭据的（文件 → 原因），供管理页如实说明。
 	Skipped map[string]string
+	// Dirs 实际扫描到有效快照的目录（仅 ListWorkBuddyDesktopAll 填充，排障用）。
+	Dirs []string
 }
 
 // ListWorkBuddyDesktop 扫本机桌面端登录态，返回按 uid 去重后的账号（每个 uid 取最新快照）。

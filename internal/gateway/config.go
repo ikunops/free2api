@@ -123,6 +123,12 @@ type Config struct {
 		//   - off 关闭直拨，全部交回系统解析（DoH 本身被 VPN 拦时用）。
 		// 非法值归一为 auto（不报错：这是排查用的逃生门，不该挡住启动）。
 		RealIPDial string `json:"real_ip_dial"`
+		// RefreshDisabled 关闭本实例的 token 主动刷新（默认 false）。
+		// 与外部账号管理器（如 wb-switch）共用同一登录会话时必须置 true：
+		// 两边各持一把一次性 refresh_token，都刷新会互相作废，反复几次后
+		// 上游判定会话异常并整体吊销（实测 2026-12-09 三个号同秒 12153 revoked）。
+		// 置 true 后本实例只通过 autosync 消费外部同步来的令牌，不主动 refresh。
+		RefreshDisabled bool `json:"refresh_disabled"`
 	} `json:"upstream"`
 
 	Features struct {

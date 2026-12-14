@@ -139,9 +139,12 @@ func (r *autosyncRunner) buildSources() []autosyncSource {
 	var out []autosyncSource
 
 	// workbuddy-desktop：直读客户端自己的 .info 快照（不依赖 wb-switch 是否在跑）。
+	// 路径**自动发现**：扫所有可能的安装形态（CN/国际版桌面端、IDE 扩展、userData），
+	// 合并结果并按 uid 取最新快照——写死单个路径会漏掉另一种形态的客户端。
+	// 配置 WbDeskAuthDir 非空时只扫该目录（显式覆盖，测试与特殊部署用）。
 	deskDir := r.h.wbDeskAuthDir()
 	out = append(out, autosyncSource{kind: "workbuddy-desktop", read: func() ([]autosyncAccount, error) {
-		res, err := source.ListWorkBuddyDesktop(deskDir)
+		res, err := source.ListWorkBuddyDesktopAll(deskDir)
 		if err != nil {
 			return nil, err
 		}

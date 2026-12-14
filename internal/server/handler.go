@@ -23,6 +23,7 @@ import (
 	"free2api/internal/prompt"
 	"free2api/internal/responses"
 	"free2api/internal/session"
+	"free2api/internal/source"
 	"free2api/internal/upstream"
 	"free2api/internal/webui"
 )
@@ -174,6 +175,9 @@ type Handler struct {
 	// modelDead 池级死模型负缓存（modeldead.go）：上游权威答复「无此模型」的
 	// 模型从目录与路由剔除，TTL 到期自动复测。落盘持久，重启不丢。
 	modelDead *ModelDeadList
+	// owner 刷新所有权判定（owner.go）：账本里有该号 → external（网关不刷），
+	// 否则 free（网关自刷）。运行时动态判定，不落盘到凭证文件。
+	owner *ownerResolver
 }
 
 // creditsPrewarmDelay：启动后多久在后台预热一次余额。生产固定 3s（让监听先就绪）。
@@ -210,6 +214,15 @@ func NewHandler(cfg Config) *Handler {
 	} else {
 		h.modelDead = newModelDeadList(filepath.Join(filepath.Dir(authDir), "data", "modeldead.json"))
 	}
+	// 刷新所有权：读 wb-switch 账本判定哪些号由外部管理器负责刷新。
+	// 账本路径走配置覆盖（cfg.WBLedgerPath）或默认 ~/.wb-switch/accounts.json。
+	ledgerPath := cfg.WBLedgerPath
+	h.owner = newOwnerResolver(func() ([]autosyncAccount, error) {
+		if ledgerPath == "" {
+			ledgerPath = source.DefaultWBSwitchPath()
+		}
+		return readWBSwitchLedger(ledgerPath)
+	})
 	h.mux.HandleFunc("POST /v1/chat/completions", h.withAuth(h.chatCompletions))
 	// Responses 出口：Codex 等只认 wire_api="responses" 的客户端直连本进程，
 	// 不再需要外挂一个协议翻译进程（见 sink.go / internal/responses）。
@@ -412,6 +425,30 @@ func (h *Handler) healthz(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// accountsWithOwner 给 /status 的账号列表补 owner 字段（external / free）。
+// 管理页据此显示「这号归谁刷新」：external = wb-switch 负责，free = 网关自刷。
+func (h *Handler) accountsWithOwner() []map[string]any {
+	list := h.cfg.Pool.List()
+	out := make([]map[string]any, 0, len(list))
+	for _, st := range list {
+		raw, err := json.Marshal(st)
+		if err != nil {
+			continue
+		}
+		var m map[string]any
+		if json.Unmarshal(raw, &m) != nil {
+			continue
+		}
+		owner := "free"
+		if h.owner != nil && h.owner.ownerOf(st.UID) == ownerExternal {
+			owner = "external"
+		}
+		m["refresh_owner"] = owner
+		out = append(out, m)
+	}
+	return out
+}
+
 func (h *Handler) status(w http.ResponseWriter, r *http.Request) {
 	total, healthy, cooling, disabled, inFlightFull := h.cfg.Pool.CountsDetailed()
 	sticky := 0
@@ -429,7 +466,10 @@ func (h *Handler) status(w http.ResponseWriter, r *http.Request) {
 	// realm_totals 按域分组的计数汇总（双 realm 并存时运维一眼看到各域可用性）：
 	// 只新增字段，既有 total/healthy/cooling/disabled/in_flight_full 汇总键不变（零回归）。
 	writeJSON(w, http.StatusOK, map[string]any{
-		"accounts":        h.cfg.Pool.List(),
+// accounts：在 pool.Status 之上补 owner（刷新所有权，见 owner.go）。
+		// 不改 pool.Status 结构——那是持久化结构，加字段会污染 state.json。
+		"accounts":        h.accountsWithOwner(),
+
 		"producer_totals": h.producerTotalsView(),
 		"total":           total,
 		"healthy":         healthy,
@@ -2271,7 +2311,10 @@ func (h *Handler) chatEndpoint(w http.ResponseWriter, r *http.Request, proto cha
 		heldUID = acct.UID
 
 		// token 临近过期 → 先 refresh（失败冷却换号）
-		if acct.NeedsRefresh(h.cfg.RefreshSkew) {
+		// refresh_disabled 或该号归外部管理器（owner=external）时不刷新，直接用现有令牌。
+		// owner 判定见 owner.go：账本里有这个号 → 由 wb-switch 刷新，网关抢着刷会互踢。
+		if !h.cfg.Upstream.RefreshDisabled && h.owner.ownerOf(acct.UID) == ownerFree &&
+			acct.NeedsRefresh(h.cfg.RefreshSkew) {
 			if err := h.cfg.Upstream.RefreshToken(acct); err != nil {
 				lastErr = err
 				var ue *upstream.Error

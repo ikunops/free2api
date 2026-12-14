@@ -188,6 +188,12 @@ func Start(opts Options) (*Instance, error) {
 		realIPDialDescription(upstream.RealIPDialPolicy()))
 
 	up := upstream.New()
+	// token 主动刷新总开关：与外部账号管理器（wb-switch）共用会话时必须关闭，
+	// 否则两边各刷一次、互相作废 refresh_token，上游会吊销整个会话。
+	up.RefreshDisabled = cfg.Upstream.RefreshDisabled
+	if up.RefreshDisabled {
+		log.Printf("token 主动刷新已禁用（upstream.refresh_disabled=true）：只消费 autosync 同步来的令牌")
+	}
 	up.GatewayBase = gatewayBaseURL(cfg.Listen)
 	up.GatewayAPIKey = cfg.APIKey
 	// 短 RPC 总时长上限（refresh/checkin/balance/FetchModels），语义不变。
@@ -357,6 +363,9 @@ func Start(opts Options) (*Instance, error) {
 	// 通道口自身不挂管理面（channels.go 里 AdminEnabled=false），不需要这个回调。
 	baseCfg.ChannelStatus = runner.Status
 	h := server.NewHandler(baseCfg)
+	// 把 handler 的刷新所有权判定接到 scheduler：账本里有该号（owner=external）时，
+	// 签到/保活都不刷新，避免与 wb-switch 各刷一次、互相作废 refresh_token。
+	sch.SetShouldRefresh(h.ShouldRefreshToken)
 	// 池级死模型表：主口与各出口口共用一份（号池 / 粘性 / 冷却都是共享的，这张表不能各持
 	// 一份，否则主口标死的模型在专用口照列）。必须在下方 Reconcile 之前交给 runner。
 	runner.ShareModelDead(h.SharedModelDead())
