@@ -62,3 +62,4 @@ docs/
 # Go local cache (agent/test only)
 .gocache/
 work/gocache/
+release/-.old-running
