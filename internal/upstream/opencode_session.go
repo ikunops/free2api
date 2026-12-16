@@ -305,18 +305,19 @@ func HarvestOpenCodeSessions(logPath string, keys []string) int {
 		if i < 0 {
 			continue
 		}
-		// 会话 id = ses_ + base62（遇到非字母数字即止）。
-		start := i + len(pattern) - 4 // 从 "ses_" 起
+		// 会话 id = ses_ + base62 正文。注意从 "ses_" 之后开始扫——isBase62 不认
+		// 下划线，若从 "ses_" 的 s 起扫会停在 '_' 上（曾致收割 0 的 bug）。
+		start := i + len(pattern) // 指向 "ses_" 之后的正文
 		end := start
 		for end < len(line) && isBase62(line[end]) {
 			end++
 		}
-		if end-start < 4+20 { // ses_ + 至少 20 位正文
+		if end-start < 20 { // 正文至少 20 位
 			continue
 		}
 		// 行内须有 providerID=opencode（zen / zen go 都是它）；容错:
 		// 有些行 provider 信息在相邻行，宁可多收——形态校验 + Pick 后探活兜底。
-		id := string(line[start:end])
+		id := "ses_" + string(line[start:end])
 		for _, key := range keys {
 			if opencodeSessionsPool.Add(key, id) {
 				added++
