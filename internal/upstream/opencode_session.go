@@ -122,6 +122,45 @@ func (p *opencodeSessionPool) Add(key, sessionID string) bool {
 	return !existed
 }
 
+// addBatch 批量登记（收割路径专用）：一次加锁、一次落盘。
+// 逐个 Add 会每次 saveLocked（实测 104 次落盘拖慢收割到 8 分钟），批量后只剩每 key 一次。
+func (p *opencodeSessionPool) addBatch(key string, ids []string) int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	b := p.bucket(key)
+	now := time.Now()
+	added := 0
+	for _, id := range ids {
+		id = strings.TrimSpace(id)
+		if !validOpenCodeSessionShape(id) {
+			continue
+		}
+		_, existed := b.ids[id]
+		if !existed && len(b.ids) >= opencodeSessionPoolCap {
+			p.pruneLocked(b, now)
+			if len(b.ids) >= opencodeSessionPoolCap {
+				oldestID, oldestAt := "", now
+				for id2, at := range b.ids {
+					if oldestID == "" || at.Before(oldestAt) {
+						oldestID, oldestAt = id2, at
+					}
+				}
+				delete(b.ids, oldestID)
+			}
+		}
+		b.ids[id] = now
+		if !existed {
+			added++
+			log.Printf("[opencode] session pool: +%s (bucket=%s total=%d)", id[:16], keyBucket(key)[:8], len(b.ids))
+		}
+	}
+	if added > 0 {
+		p.dirty = true
+		p.saveLocked()
+	}
+	return added
+}
+
 // Pick 取该 key 当前最"新鲜"的会话 id（最近确认可用者），无可用返回空串。
 // 探活成功方调用 Touch 续期；429 的 id 由 MarkDead 剔除。
 func (p *opencodeSessionPool) Pick(key string) string {
@@ -298,7 +337,7 @@ func HarvestOpenCodeSessions(logPath string, keys []string) int {
 	sc := bufio.NewScanner(f)
 	sc.Buffer(make([]byte, 0, 256*1024), 1024*1024)
 	pattern := []byte("session.id=ses_")
-	added := 0
+	seen := map[string]bool{}
 	for sc.Scan() {
 		line := sc.Bytes()
 		i := indexBytes(line, pattern)
@@ -317,12 +356,15 @@ func HarvestOpenCodeSessions(logPath string, keys []string) int {
 		}
 		// 行内须有 providerID=opencode（zen / zen go 都是它）；容错:
 		// 有些行 provider 信息在相邻行，宁可多收——形态校验 + Pick 后探活兜底。
-		id := "ses_" + string(line[start:end])
-		for _, key := range keys {
-			if opencodeSessionsPool.Add(key, id) {
-				added++
-			}
-		}
+		seen["ses_"+string(line[start:end])] = true
+	}
+	ids := make([]string, 0, len(seen))
+	for id := range seen {
+		ids = append(ids, id)
+	}
+	added := 0
+	for _, key := range keys {
+		added += opencodeSessionsPool.addBatch(key, ids)
 	}
 	return added
 }
