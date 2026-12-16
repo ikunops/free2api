@@ -434,15 +434,13 @@ func (c *Client) opencodeChatStreamContext(ctx context.Context, a *auth.Auth, bo
 			return nil, 0, nil, fmt.Errorf("read body: %w", rerr)
 		}
 		kind := classifyOpenCode(resp.StatusCode, string(raw))
-		// 429 FreeUsageLimitError = 该会话 id 上游不认（或额度耗尽）：池里剔除，
-		// 让下次请求回落下一个 id / 派生值。额度耗尽时全池都会被逐个剔——最终回落
-		// 派生值 429 走 soft_rate（Retry-After 对齐重置墙钟），语义正确。
-		if resp.StatusCode == http.StatusTooManyRequests && isRealSession {
-			if strings.Contains(strings.ToLower(string(raw)), "freeusagelimit") ||
-				strings.Contains(strings.ToLower(string(raw)), "freeusage limit") {
-				opencodeSessionsPool.MarkDead(key, outboundSession)
-			}
-		}
+		// 429 FreeUsageLimitError **不剔 id**（2026-12-16 实测修正）：免费额度是
+		// **key 级**共享小时窗口（同 key 下不同 session id 的 429 retry-after 各异
+		// 且指向同一 reset），额度耗尽时把 id 全剔只会误伤——重置后这些 id 照样
+		// 能用（Pick 按"最近确认可用"取，Touch 续期自然恢复）。真正的 id 失效是
+		// 401 session_dead（key 过期），那种情况整号都会进 session_dead 冷却，
+		// 无需在这里单独处理。
+		_ = isRealSession // 保留变量供后续可能的会话级诊断；当前 429 不再剔池
 		log.Printf("WARN: [upstream] opencode chat acct=%s: upstream %d %s body=%s",
 			logfmt.Label(a.UID, a.Nickname), resp.StatusCode, kind, truncate(string(raw), 200))
 		if kind == ErrNone {
