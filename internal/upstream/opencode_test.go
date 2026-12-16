@@ -375,3 +375,93 @@ func TestOpenCodeUpstreamBasePriority(t *testing.T) {
 		t.Errorf("opencodeBase = %q, want 内置缺省 zen base", got)
 	}
 }
+
+// TestOpenCodeInjectEnvBlock 免费层 env 闸门（2026-12-16 升级）：出站体必须带
+// <env>…</env>（含 Working directory 行）。三种形态：无 system 头插、string system
+// 前置拼接、分片数组 content 头插 text 分片；坏 JSON 原样返回。
+func TestOpenCodeInjectEnvBlock(t *testing.T) {
+	// 无 system：头插一条。
+	b := []byte(`{"model":"m","messages":[{"role":"user","content":"hi"}]}`)
+	out := opencodeInjectEnvBlock(b)
+	var obj map[string]any
+	if err := json.Unmarshal(out, &obj); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	msgs := obj["messages"].([]any)
+	if len(msgs) != 2 {
+		t.Fatalf("messages len = %d, want 2（头插一条 system）", len(msgs))
+	}
+	first := msgs[0].(map[string]any)
+	if first["role"] != "system" || !strings.Contains(first["content"].(string), "<env>") ||
+		!strings.Contains(first["content"].(string), "Working directory:") {
+		t.Errorf("first message = %v, want <env> system 块", first)
+	}
+
+	// string system：前置拼接、原文保留、消息数不变。
+	b2 := []byte(`{"model":"m","messages":[{"role":"system","content":"orig"},{"role":"user","content":"hi"}]}`)
+	out2 := opencodeInjectEnvBlock(b2)
+	var obj2 map[string]any
+	json.Unmarshal(out2, &obj2)
+	msgs2 := obj2["messages"].([]any)
+	if len(msgs2) != 2 {
+		t.Fatalf("messages len = %d, want 2（拼接不增条数）", len(msgs2))
+	}
+	c2 := msgs2[0].(map[string]any)["content"].(string)
+	if !strings.HasPrefix(c2, "<env>") || !strings.Contains(c2, "orig") {
+		t.Errorf("system content = %q, want env 前置 + orig 保留", c2)
+	}
+
+	// 坏 JSON：原样返回。
+	bad := []byte(`{not-json`)
+	if got := opencodeInjectEnvBlock(bad); string(got) != string(bad) {
+		t.Errorf("bad json mutated: %q", got)
+	}
+}
+
+// TestOpenCodeSessionPool 验证会话池基本行为：Add/Pick/MarkDead 生命周期与
+// 派生值隔离（Pick 空池返回空串，绝不把派生值当真 id）。
+func TestOpenCodeSessionPool(t *testing.T) {
+	p := newOpenCodeSessionPool("") // 不落盘
+	key := "sk-test-key"
+	if got := p.Pick(key); got != "" {
+		t.Errorf("empty pool Pick = %q, want 空串", got)
+	}
+	if !p.Add(key, "ses_d834fd1bcffeKg4d353v6MFKVd") {
+		t.Fatal("Add real id = false, want true")
+	}
+	if got := p.Pick(key); got != "ses_d834fd1bcffeKg4d353v6MFKVd" {
+		t.Errorf("Pick = %q", got)
+	}
+	// 形态校验：非法 id 拒收。
+	if p.Add(key, "not-a-session") {
+		t.Error("Add invalid id = true, want false")
+	}
+	// 另一把 key 的桶是隔离的。
+	if p.Pick("sk-other-key") != "" {
+		t.Error("other key bucket should be empty")
+	}
+	// MarkDead 后 Pick 回落空。
+	p.MarkDead(key, "ses_d834fd1bcffeKg4d353v6MFKVd")
+	if got := p.Pick(key); got != "" {
+		t.Errorf("Pick after MarkDead = %q, want 空", got)
+	}
+}
+
+// TestOpenCodeOutboundSessionPrefersReal 出站会话选择：池里有真实 id 用真实 id；
+// 池空回落派生值（免费层 429 走冷却，付费层可用）。
+func TestOpenCodeOutboundSessionPrefersReal(t *testing.T) {
+	a := &auth.Auth{UID: "oc-real", AccessToken: "sk-pool-test-key"}
+	a.SetProducer(ProducerOpenCode)
+	derived := opencodeSessionID(a)
+	// 池空 → 派生值。
+	if got := opencodeOutboundSession(a); got != derived {
+		t.Errorf("empty pool outbound = %q, want derived %q", got, derived)
+	}
+	// 放入真实 id → 用真实 id。
+	opencodeSessionsPool.Add("sk-pool-test-key", "ses_aaaabbbbccccddddeeeeffff")
+	if got := opencodeOutboundSession(a); got == derived || !strings.HasPrefix(got, "ses_") {
+		t.Errorf("outbound = %q, want 池中真实 id（derived=%q）", got, derived)
+	}
+	// 清理（单例池，测试间互扰防护）。
+	opencodeSessionsPool.MarkDead("sk-pool-test-key", "ses_aaaabbbbccccddddeeeeffff")
+}

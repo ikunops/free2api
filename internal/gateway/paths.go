@@ -5,7 +5,10 @@
 // 对应文件不落盘。
 package gateway
 
-import "path/filepath"
+import (
+	"os"
+	"path/filepath"
+)
 
 // ModelJSONPath 由 state.json 推导 model.json（context_length 四级查找链第 3 级缓存）。
 func ModelJSONPath(stateFile string) string {
@@ -29,4 +32,23 @@ func ZCodeEntitledJSONPath(stateFile string) string {
 		return ""
 	}
 	return filepath.Join(filepath.Dir(stateFile), "zcode_entitled.json")
+}
+
+// OpenCodeSessionsJSONPath 由 state.json 推导 opencode_sessions.json（opencode 免费层
+// 真实会话池落盘，见 upstream/opencode_session.go）。
+func OpenCodeSessionsJSONPath(stateFile string) string {
+	if stateFile == "" {
+		return ""
+	}
+	return filepath.Join(filepath.Dir(stateFile), "opencode_sessions.json")
+}
+
+// OpenCodeLogPath OpenCode CLI 本地日志（会话收割源，见 upstream.HarvestOpenCodeSessions）。
+// 空串 = 本机无 opencode CLI（收割协程静默空转）。
+func OpenCodeLogPath() string {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return ""
+	}
+	return filepath.Join(home, ".local", "share", "opencode", "log", "opencode.log")
 }

@@ -105,6 +105,10 @@ func Start(opts Options) (*Instance, error) {
 	// 仓库种子 embed；models.dev 按需拉取成功后原子写回。
 	upstream.SetModelCatalogPath(ModelJSONPath(cfg.StateFile))
 
+	// opencode 免费层真实会话池接线：落盘 data/opencode_sessions.json（随 ./data
+	// volume 持久化）。收割协程在 server 装配完成后启动（下方 StartOpenCodeHarvester）。
+	upstream.InitOpenCodeSessionPool(OpenCodeSessionsJSONPath(cfg.StateFile))
+
 	// redisstore：未配置/连接失败 → Noop（纯内存模式，一切功能照常）。
 	store := redisstore.New(cfg.Upstash.URL, cfg.Upstash.Token)
 
@@ -394,6 +398,24 @@ func Start(opts Options) (*Instance, error) {
 	autoSync := server.NewAutosyncRunner(h, 0)
 	autoSync.Start()
 	cleanups.add(autoSync.Close)
+	// opencode 免费层真实会话收割：tail 本机 opencode CLI 日志，把用户正常使用
+	// opencode 产生的会话 id 收进池（按 key 分桶），出站侧优先复用（免费层闸门
+	// 要求真实登记的会话，见 upstream/opencode_session.go）。本机没装 opencode
+	// 时协程静默空转。
+	upstream.StartOpenCodeHarvester(ctx, OpenCodeLogPath(), func() []string {
+		keys := []string{}
+		for _, st := range baseCfg.Pool.List() {
+			if st.Producer != upstream.ProducerOpenCode {
+				continue
+			}
+			if acct := baseCfg.Pool.AuthByUID(st.UID); acct != nil {
+				if k := acct.AccessTokenValue(); k != "" {
+					keys = append(keys, k)
+				}
+			}
+		}
+		return keys
+	})
 	// 输出配置一变（PUT /admin/output，含 channels 增删改）就调和一次监听器，幂等。
 	outputStore.OnChange(runner.Reconcile)
 	runner.Reconcile(outputStore.Get())

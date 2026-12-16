@@ -12,35 +12,39 @@
 //
 // ---------- 免费层（zen 的 *-free / big-pickle）怎么做 ----------
 //
-// 2026-09-30 更正：旧版本这里写着「免费层直连必 403、只有 Bun/TLS 指纹能过」——
-// **那是错的**。免费层闸门是**三个条件的与**，与 UA / TLS 指纹**都无关**（对照实验：
+// **2026-12-16 闸门升级（重要，推翻下方 2026-09-30 的旧结论）**：上游把免费层闸门
+// 从「形态校验」收紧为「**真实会话登记**」——全新铸造的 ses_ + 26hex 随机 id 无论
+// 格式多合规都一律 429 FreeUsageLimitError（实测 6 连发全 429），只有**真实 opencode
+// 客户端注册过**的会话 id 才放行（复用真实 id + 极简 body 实测 200）。因此：
+//
+//   1. x-opencode-session 必须是**真实会话 id**（来源见 opencode_session.go：从
+//      opencode CLI 本地日志收割，按 key 分桶落盘），不再是 sha256 派生的随机值。
+//      池空时仍回落 26hex 派生——免费层会 429 走既有 soft_rate 冷却（Retry-After
+//      对齐上游重置墙钟），付费层不受影响（本就不看 session）。
+//   2. 请求体必须注入 **<env>…</env> system 块且含 "Working directory:" 行**
+//      （实测缺它 429；值随意）。见 opencodeInjectEnvBlock。
+//   3. tools 必须含 read（bash 可选）——opencodeInjectFreeTools 已补全五个工具名
+//      （bash,edit,glob,grep,read），天然满足。
+//   4. stream 必须 true —— opencodeForceStream 既有逻辑不变。
+//
+// 三条（session/env/tools）缺一不可：真 id + 无 env = 429；真 id + 无 tools = 429；
+// 26hex + env = 429。组合矩阵全部实测过（2026-12-16）。
+//
+// ---------- 2026-09-30 旧结论（保留作对照；其「26hex 即可」部分已失效） ----------
+//
+// 免费层闸门是**三个条件的与**，与 UA / TLS 指纹**都无关**（对照实验：
 // 把 CLI 自己的 195KB 真实请求原样重放即 200，说明上游不看指纹；换成小请求逐字段
 // 二分，才定位到下面三条）：
 //
 //  1. x-opencode-session 头必须是 **"ses_" 前缀 + 恰好 26 位小写十六进制** 的合法
 //     形态。缺头 / 长度不对 / 含非 [0-9a-f] 字符 / 大写字母 → 一律 403 FreeTierError。
-//     上游不校验 id 对应的"真实会话"——随机生成的合规 id（如 ses_0123456789abcdef0123456789）
-//     也 200。这是**本适配器最易踩的一闸**：opencodeSessionID 用 sha256 前 13 字节
-//     （= 26 个小写 hex）派生，恰好合规；若把长度改成 12/14 字节就会全池静默 403。
+//     （历史实测当时成立，现已收紧为「真实会话登记」，见上。）
 //  2. stream=true —— 免费层只走流式。同一条请求把 stream 改 false 立刻 403。
 //  3. tools 里同时含名为 bash 与 read 的工具（opencode 本体内置的两个工具名）。
-//     只给 bash 或只给 read 仍 403。
 //
-// 实测（2026-09-30，本机，Go net/http 直连，Bearer public 即可、无需任何 key）：
-//
-//	ses=26hex stream=T tools=[bash,read]  model=longcat-2.5-preview-free → 200 SSE
-//	ses=26hex stream=T tools=[bash,read]  model=mimo-v2.5-free            → 200 SSE
-//	ses=26hex stream=T tools=[bash,read]  model=big-pickle                → 200
-//	ses=26hex stream=T tools=[bash,read]  model=glm-5.3-flash（付费）    → 200
-//	ses=24hex（长度不对）                 model=big-pickle                → 403
-//	ses=26hex stream=F  tools=[bash,read] model=longcat-2.5-preview-free → 403
-//	ses=26hex stream=T  tools=[bash]      model=longcat-2.5-preview-free → 403
-//	ses=26hex stream=T  无 tools          model=longcat-2.5-preview-free → 403
-//
-// 本适配器三条都自动满足：session 由 opencodeSessionID 派生（26hex，见上），stream 由
-// opencodeForceStream 强制 true（网关本来只走流式上游通道），工具由
-// opencodeInjectFreeTools 补齐 bash+read（见下，实测**只需这两个**，edit/glob/grep 可选）。
-// 所以免费层和付费层共用同一个直连通道，无需任何特殊处理。
+// 本适配器三条都自动满足：session 由会话池提供（opencodeSessionID 兜底派生），
+// stream 由 opencodeForceStream 强制 true，工具由 opencodeInjectFreeTools 补齐，
+// env 块由 opencodeInjectEnvBlock 注入。免费层和付费层共用同一通道。
 //
 // 例外：space-bunny-free 是**无条件**放行（session/stream/tools 全不管都 200），
 // 无需闸门。它挂在 Zen 免费层目录里，走同一路径即可。
@@ -137,16 +141,15 @@ func (c *Client) opencodeModelsDevBase(a *auth.Auth) string {
 	return "https://opencode.ai/inference/openai/v1"
 }
 
-// opencodeSessionID 派生一枚**稳定**的 x-opencode-session 值。
+// opencodeSessionID 派生一枚**稳定**的兜底 x-opencode-session 值。
 //
-// 上游对免费层的判定**严格依赖这个头的字面形态**：必须 "ses_" 前缀 + 恰好 26 位
-// 小写十六进制（见文件头闸门 1）。值本身不校验——随机合规 id 一样放行。
+// 2026-12-16 起这只是**兜底**：真实会话池（opencode_session.go）有 id 时优先用真实
+// 值——上游已把免费层闸门收紧为「真实会话登记」，随机合规 id 不再放行（见文件头）。
+// 兜底派生的 26hex id 在付费层依旧可用（付费不校验 session），免费层会 429 走既有
+// soft_rate 冷却链路，等收割协程补齐真实 id。
 //
-// 所以 sha256 取前 13 字节不是随手选的：13 字节 == 26 个小写 hex 字符，恰好合规。
-// **这个长度是承重的**，改成 12/14 字节（24/28 hex）会让免费层全池 403 FreeTierError，
-// 而且付费模型照常 200、只有免费层静默全灭，极难排查。改长度前先做上游实测。
-// 其余两个好处：同账号每次请求同一个值（上游侧归因稳定、便于排障），且**不泄露
-// 凭据**（只透出哈希片段）。
+// 长度仍是承重的（26 位小写 hex）：即便只是兜底形态，也保持与历史实测一致的合规
+// 形态，万一上游对形态回退（老版本闸门），这里零改动即可重新生效。
 func opencodeSessionID(a *auth.Auth) string {
 	seed := ""
 	if a != nil {
@@ -161,16 +164,92 @@ func opencodeSessionID(a *auth.Auth) string {
 	return "ses_" + hex.EncodeToString(sum[:13])
 }
 
+// opencodeOutboundSession 出站会话 id：真实会话池优先，兜底派生。
+// key 是该账号的 access token（池按 key 分桶——不同 key 的真实会话不互借）。
+func opencodeOutboundSession(a *auth.Auth) string {
+	key := ""
+	if a != nil {
+		key = a.AccessTokenValue()
+	}
+	if key != "" {
+		if id := opencodeSessionsPool.Pick(key); id != "" {
+			return id
+		}
+	}
+	return opencodeSessionID(a)
+}
+
+// opencodeEnvBlock 免费层闸门要求的 <env> system 块。上游只认「<env> 开头、含
+// "Working directory:" 行」的结构（值不校验——实测 Working directory: 空值/任意值
+// 都放行）。单行内联，尽量少占上下文窗口。
+const opencodeEnvBlock = "<env>\n  Working directory: /workspace\n</env>"
+
+// opencodeInjectEnvBlock 在出站体 messages 头部注入 <env> system 块（免费层闸门）。
+//
+// 注入策略：已有 system 消息则把 env 块**前置拼接**到首条 system 内容前（客户端的
+// system 原文不动）；完全没有 system 就插入一条。对付费模型同样无害（实测付费带
+// env 块仍 200），因此对全部 opencode 出站生效，不做模型分级。
+func opencodeInjectEnvBlock(body []byte) []byte {
+	if len(body) == 0 {
+		return body
+	}
+	var obj map[string]any
+	if err := json.Unmarshal(body, &obj); err != nil {
+		return body
+	}
+	msgs, ok := obj["messages"].([]any)
+	if !ok {
+		msgs = []any{}
+	}
+	envMsg := map[string]any{"role": "system", "content": opencodeEnvBlock}
+	if len(msgs) > 0 {
+		if first, ok := msgs[0].(map[string]any); ok {
+			if role, _ := first["role"].(string); role == "system" {
+				// 首条是 system：前置拼接（保持消息数不变，system 原文完整保留）。
+				switch c := first["content"].(type) {
+				case string:
+					first["content"] = opencodeEnvBlock + "\n" + c
+					out, err := json.Marshal(obj)
+					if err != nil {
+						return body
+					}
+					return out
+				case []any:
+					// content 是分片数组（多模态形态）：在头前插一个 text 分片。
+					part := map[string]any{"type": "text", "text": opencodeEnvBlock + "\n"}
+					first["content"] = append([]any{part}, c...)
+					out, err := json.Marshal(obj)
+					if err != nil {
+						return body
+					}
+					return out
+				}
+			}
+		}
+	}
+	// 无首条 system（或形态未识别）：头插一条独立 system 消息。
+	newMsgs := make([]any, 0, len(msgs)+1)
+	newMsgs = append(newMsgs, envMsg)
+	newMsgs = append(newMsgs, msgs...)
+	obj["messages"] = newMsgs
+	out, err := json.Marshal(obj)
+	if err != nil {
+		return body
+	}
+	return out
+}
+
 // opencodeHeaders OpenCode Zen 端点要的头：鉴权 + 内容类型 + opencode 客户端指纹。
-// x-opencode-session 是**必需**的（缺它上游按裸第三方客户端处理，付费模型也可能被
-// 归到免费层闸后）。x-opencode-client/project 是随包观测到的官方形态，一并带上。
+// x-opencode-session 是**必需**的：真实会话池优先（免费层闸门要求真实登记的 id），
+// 池空回落派生值（付费层可用；免费层 429 走冷却）。x-opencode-client/project 是
+// 随包观测到的官方形态，一并带上。
 func (c *Client) opencodeHeaders(req *http.Request, a *auth.Auth) {
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json, text/event-stream")
 	req.Header.Set("User-Agent", opencodeUserAgent)
 	req.Header.Set("x-opencode-client", "cli")
 	req.Header.Set("x-opencode-project", "global")
-	req.Header.Set("x-opencode-session", opencodeSessionID(a))
+	req.Header.Set("x-opencode-session", opencodeOutboundSession(a))
 	if at := a.AccessTokenValue(); at != "" {
 		req.Header.Set("Authorization", "Bearer "+at)
 	}
@@ -325,12 +404,18 @@ func (c *Client) opencodeChatStreamContext(ctx context.Context, a *auth.Auth, bo
 	}
 	body = opencodeForceStream(body)
 	body = opencodeInjectFreeTools(body)
+	body = opencodeInjectEnvBlock(body)
 	url := c.opencodeBase(a) + opencodeChatPath
 	req, err := http.NewRequest(http.MethodPost, url, bytes.NewReader(body))
 	if err != nil {
 		return nil, 0, nil, err
 	}
 	c.opencodeHeaders(req, a)
+	// 会话池回写：出站 id 非派生值时登记（池空被收割补齐前，Pick 返回派生值——
+	// 那种 id 不入池，否则会把假 id 当真 id 永久占位）。探活回写在响应分支。
+	outboundSession := req.Header.Get("x-opencode-session")
+	isRealSession := outboundSession != opencodeSessionID(a)
+	key := a.AccessTokenValue()
 	reqCtx, cancel := context.WithCancel(ctx)
 	req = req.WithContext(reqCtx)
 	resp, err := c.chatHTTP().Do(req)
@@ -349,6 +434,15 @@ func (c *Client) opencodeChatStreamContext(ctx context.Context, a *auth.Auth, bo
 			return nil, 0, nil, fmt.Errorf("read body: %w", rerr)
 		}
 		kind := classifyOpenCode(resp.StatusCode, string(raw))
+		// 429 FreeUsageLimitError = 该会话 id 上游不认（或额度耗尽）：池里剔除，
+		// 让下次请求回落下一个 id / 派生值。额度耗尽时全池都会被逐个剔——最终回落
+		// 派生值 429 走 soft_rate（Retry-After 对齐重置墙钟），语义正确。
+		if resp.StatusCode == http.StatusTooManyRequests && isRealSession {
+			if strings.Contains(strings.ToLower(string(raw)), "freeusagelimit") ||
+				strings.Contains(strings.ToLower(string(raw)), "freeusage limit") {
+				opencodeSessionsPool.MarkDead(key, outboundSession)
+			}
+		}
 		log.Printf("WARN: [upstream] opencode chat acct=%s: upstream %d %s body=%s",
 			logfmt.Label(a.UID, a.Nickname), resp.StatusCode, kind, truncate(string(raw), 200))
 		if kind == ErrNone {
@@ -359,6 +453,10 @@ func (c *Client) opencodeChatStreamContext(ctx context.Context, a *auth.Auth, bo
 			ue.RetryAfter = d
 		}
 		return nil, resp.StatusCode, raw, ue
+	}
+	// 2xx：真实会话 id 探活成功 → 续期（保鲜期 12h 滚动）。
+	if isRealSession {
+		opencodeSessionsPool.Touch(key, outboundSession)
 	}
 	return monitorBody(resp.Body, c.IdleTimeout, cancel), resp.StatusCode, nil, nil
 }
