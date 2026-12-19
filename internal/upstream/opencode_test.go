@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 
 	"free2api/internal/auth"
 )
@@ -464,4 +465,31 @@ func TestOpenCodeOutboundSessionPrefersReal(t *testing.T) {
 	}
 	// 清理（单例池，测试间互扰防护）。
 	opencodeSessionsPool.MarkDead("sk-pool-test-key", "ses_aaaabbbbccccddddeeeeffff")
+}
+
+// TestOpenCodeSessionPoolCoolingRotation 钉住「额度按 session 计」的轮换语义：
+// Cool 冷却后 Pick 换下一个；全冷却回落最早到期；Touch 清冷却。
+func TestOpenCodeSessionPoolCoolingRotation(t *testing.T) {
+	p := newOpenCodeSessionPool("")
+	key := "sk-cool-test"
+	a := "ses_aaaabbbbccccddddeeeeffff"
+	b := "ses_bbbbccccddddeeeeffffaaaa"
+	p.Add(key, a)
+	p.Add(key, b)
+	p.Touch(key, a) // a 最近确认可用
+	if got := p.Pick(key); got != a {
+		t.Fatalf("pick = %q, want %q", got, a)
+	}
+	p.Cool(key, a, time.Now().Add(time.Hour))
+	if got := p.Pick(key); got != b {
+		t.Fatalf("pick after cool(a) = %q, want %q", got, b)
+	}
+	p.Cool(key, b, time.Now().Add(30*time.Minute))
+	if got := p.Pick(key); got != b {
+		t.Fatalf("all cooling fallback = %q, want earliest cooling %q", got, b)
+	}
+	p.Touch(key, a) // 成功清冷却
+	if got := p.Pick(key); got != a {
+		t.Fatalf("pick after touch(a) = %q, want %q", got, a)
+	}
 }

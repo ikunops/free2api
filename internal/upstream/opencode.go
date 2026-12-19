@@ -244,12 +244,17 @@ func opencodeInjectEnvBlock(body []byte) []byte {
 // 池空回落派生值（付费层可用；免费层 429 走冷却）。x-opencode-client/project 是
 // 随包观测到的官方形态，一并带上。
 func (c *Client) opencodeHeaders(req *http.Request, a *auth.Auth) {
+	c.opencodeHeadersForSession(req, a, opencodeOutboundSession(a))
+}
+
+// opencodeHeadersForSession 指定会话 id 的头组（chat 重试轮换会话时用）。
+func (c *Client) opencodeHeadersForSession(req *http.Request, a *auth.Auth, session string) {
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json, text/event-stream")
 	req.Header.Set("User-Agent", opencodeUserAgent)
 	req.Header.Set("x-opencode-client", "cli")
 	req.Header.Set("x-opencode-project", "global")
-	req.Header.Set("x-opencode-session", opencodeOutboundSession(a))
+	req.Header.Set("x-opencode-session", session)
 	if at := a.AccessTokenValue(); at != "" {
 		req.Header.Set("Authorization", "Bearer "+at)
 	}
@@ -395,9 +400,16 @@ func opencodeForceStream(body []byte) []byte {
 	return out
 }
 
+// opencodeSessionAttempts 单次出站最多尝试几个会话 id（429 额度耗尽时换下一个）。
+const opencodeSessionAttempts = 4
+
 // opencodeChatStreamContext OpenCode 的 chat 出站：单路径、原样 body、opencode 头组。
 // 结构对齐 ChatStreamContext（同一套错误信封与 idle 掐流），只是把路径/头/分类换成
 // OpenCode 口径。返回签名与 ChatStreamContext 完全一致，handler 侧无需分支。
+//
+// 429 FreeUsageLimitError 时轮换会话重试：2026-12-20 实测免费额度按 **session** 计
+// （同 key 下 CLI 的会话 200、池里旧会话 429 且 retry-after 各异），把该会话记冷却
+// 后换下一个会话再试；全部冷却才把 429 交回 handler 走账号级软冷却。
 func (c *Client) opencodeChatStreamContext(ctx context.Context, a *auth.Auth, body []byte, meta ChatMeta) (io.ReadCloser, int, []byte, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -406,57 +418,71 @@ func (c *Client) opencodeChatStreamContext(ctx context.Context, a *auth.Auth, bo
 	body = opencodeInjectFreeTools(body)
 	body = opencodeInjectEnvBlock(body)
 	url := c.opencodeBase(a) + opencodeChatPath
-	req, err := http.NewRequest(http.MethodPost, url, bytes.NewReader(body))
-	if err != nil {
-		return nil, 0, nil, err
-	}
-	c.opencodeHeaders(req, a)
-	// 会话池回写：出站 id 非派生值时登记（池空被收割补齐前，Pick 返回派生值——
-	// 那种 id 不入池，否则会把假 id 当真 id 永久占位）。探活回写在响应分支。
-	outboundSession := req.Header.Get("x-opencode-session")
-	isRealSession := outboundSession != opencodeSessionID(a)
 	key := a.AccessTokenValue()
-	reqCtx, cancel := context.WithCancel(ctx)
-	req = req.WithContext(reqCtx)
-	resp, err := c.chatHTTP().Do(req)
-	if err != nil {
-		cancel()
-		log.Printf("ERR: [upstream] opencode chat acct=%s: transport error: %v", logfmt.Label(a.UID, a.Nickname), err)
-		roundTripCloseIdle(c.chatHTTP().Transport)
-		return nil, 0, nil, err
-	}
-	if resp.StatusCode >= 400 {
-		raw, rerr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-		resp.Body.Close()
-		cancel()
-		if rerr != nil {
-			log.Printf("ERR: [upstream] opencode chat acct=%s: read body: %v", logfmt.Label(a.UID, a.Nickname), rerr)
-			return nil, 0, nil, fmt.Errorf("read body: %w", rerr)
+	derived := opencodeSessionID(a)
+
+	for attempt := 0; attempt < opencodeSessionAttempts; attempt++ {
+		outboundSession := opencodeOutboundSession(a)
+		isRealSession := outboundSession != derived
+		req, err := http.NewRequest(http.MethodPost, url, bytes.NewReader(body))
+		if err != nil {
+			return nil, 0, nil, err
 		}
-		kind := classifyOpenCode(resp.StatusCode, string(raw))
-		// 429 FreeUsageLimitError **不剔 id**（2026-12-16 实测修正）：免费额度是
-		// **key 级**共享小时窗口（同 key 下不同 session id 的 429 retry-after 各异
-		// 且指向同一 reset），额度耗尽时把 id 全剔只会误伤——重置后这些 id 照样
-		// 能用（Pick 按"最近确认可用"取，Touch 续期自然恢复）。真正的 id 失效是
-		// 401 session_dead（key 过期），那种情况整号都会进 session_dead 冷却，
-		// 无需在这里单独处理。
-		_ = isRealSession // 保留变量供后续可能的会话级诊断；当前 429 不再剔池
-		log.Printf("WARN: [upstream] opencode chat acct=%s: upstream %d %s body=%s",
-			logfmt.Label(a.UID, a.Nickname), resp.StatusCode, kind, truncate(string(raw), 200))
-		if kind == ErrNone {
-			return nil, resp.StatusCode, raw, nil
+		c.opencodeHeadersForSession(req, a, outboundSession)
+		reqCtx, cancel := context.WithCancel(ctx)
+		req = req.WithContext(reqCtx)
+		resp, err := c.chatHTTP().Do(req)
+		if err != nil {
+			cancel()
+			log.Printf("ERR: [upstream] opencode chat acct=%s: transport error: %v", logfmt.Label(a.UID, a.Nickname), err)
+			roundTripCloseIdle(c.chatHTTP().Transport)
+			return nil, 0, nil, err
 		}
-		ue := &Error{Kind: kind, Status: resp.StatusCode, Msg: truncate(string(raw), 200)}
-		if d, ok := ParseRetryAfter(resp.Header); ok {
-			ue.RetryAfter = d
+		if resp.StatusCode >= 400 {
+			raw, rerr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+			resp.Body.Close()
+			cancel()
+			if rerr != nil {
+				log.Printf("ERR: [upstream] opencode chat acct=%s: read body: %v", logfmt.Label(a.UID, a.Nickname), rerr)
+				return nil, 0, nil, fmt.Errorf("read body: %w", rerr)
+			}
+			kind := classifyOpenCode(resp.StatusCode, string(raw))
+			// 429 FreeUsageLimitError 且用了真实会话：额度按 session 计——冷却该
+			// 会话（retry-after，缺省 1h）并换下一个会话重试（attempt 未用尽时）。
+			if resp.StatusCode == http.StatusTooManyRequests && isRealSession && isFreeUsageLimit(raw) {
+				until := time.Now().Add(time.Hour)
+				if d, ok := ParseRetryAfter(resp.Header); ok && d > 0 {
+					until = time.Now().Add(d)
+				}
+				opencodeSessionsPool.Cool(key, outboundSession, until)
+				if attempt < opencodeSessionAttempts-1 {
+					continue
+				}
+			}
+			log.Printf("WARN: [upstream] opencode chat acct=%s: upstream %d %s body=%s",
+				logfmt.Label(a.UID, a.Nickname), resp.StatusCode, kind, truncate(string(raw), 200))
+			if kind == ErrNone {
+				return nil, resp.StatusCode, raw, nil
+			}
+			ue := &Error{Kind: kind, Status: resp.StatusCode, Msg: truncate(string(raw), 200)}
+			if d, ok := ParseRetryAfter(resp.Header); ok {
+				ue.RetryAfter = d
+			}
+			return nil, resp.StatusCode, raw, ue
 		}
-		return nil, resp.StatusCode, raw, ue
+		// 2xx：真实会话 id 探活成功 → 续期（保鲜期 12h 滚动）并清冷却。
+		if isRealSession {
+			opencodeSessionsPool.Touch(key, outboundSession)
+		}
+		return monitorBody(resp.Body, c.IdleTimeout, cancel), resp.StatusCode, nil, nil
 	}
-	// 2xx：真实会话 id 探活成功 → 续期（保鲜期 12h 滚动）。
-	if isRealSession {
-		opencodeSessionsPool.Touch(key, outboundSession)
-	}
-	return monitorBody(resp.Body, c.IdleTimeout, cancel), resp.StatusCode, nil, nil
+	return nil, 0, nil, fmt.Errorf("opencode: session attempts exhausted")
+}
+
+// isFreeUsageLimit 429 body 是否 FreeUsageLimitError（额度耗尽语义）。
+func isFreeUsageLimit(raw []byte) bool {
+	lower := strings.ToLower(string(raw))
+	return strings.Contains(lower, "freeusagelimit") || strings.Contains(lower, "free usage limit")
 }
 
 // FetchOpenCodeModels 拉 OpenCode Zen 上游的模型清单（实时权威）。

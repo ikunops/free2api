@@ -49,8 +49,12 @@ const opencodeSessionPoolCap = 64
 
 // opencodeSessions 一个 key 桶里的全部已知会话。
 type opencodeSessions struct {
-	// IDs 会话 id → 最后一次被确认可用（收割时刻或探活成功）的墙钟。
+	// ids 会话 id → 最后一次被确认可用（探活成功）的墙钟。
 	ids map[string]time.Time
+	// cool 会话 id → 额度耗尽冷却截止（429 FreeUsageLimitError 的 retry-after）。
+	// 2026-12-20 实测：免费额度**按 session 计**——同一把 key 下 CLI 自己的会话
+	// 200、池里旧会话 429 且 retry-after 各异。429 时把该会话冷却，Pick 换下一个。
+	cool map[string]time.Time
 }
 
 // opencodeSessionPool 全局会话池：key 摘要 → 会话集合。持久化到 data/ 下，
@@ -83,7 +87,7 @@ func (p *opencodeSessionPool) bucket(key string) *opencodeSessions {
 	name := keyBucket(key)
 	b, ok := p.keys[name]
 	if !ok {
-		b = &opencodeSessions{ids: map[string]time.Time{}}
+		b = &opencodeSessions{ids: map[string]time.Time{}, cool: map[string]time.Time{}}
 		p.keys[name] = b
 	}
 	return b
@@ -113,8 +117,10 @@ func (p *opencodeSessionPool) Add(key, sessionID string) bool {
 			delete(b.ids, oldestID)
 		}
 	}
-	b.ids[sessionID] = now
 	if !existed {
+		// 只给新 id 打时间戳：已有 id 的 at 是「最后一次确认可用」，收割不能刷新它
+		// （否则每轮收割把所有 at 抹平，Pick 变成随机选，大概率撞上已耗尽会话）。
+		b.ids[sessionID] = now
 		log.Printf("[opencode] session pool: +%s (bucket=%s total=%d)", sessionID[:16], keyBucket(key)[:8], len(b.ids))
 	}
 	p.dirty = true
@@ -148,8 +154,8 @@ func (p *opencodeSessionPool) addBatch(key string, ids []string) int {
 				delete(b.ids, oldestID)
 			}
 		}
-		b.ids[id] = now
 		if !existed {
+			b.ids[id] = now
 			added++
 			log.Printf("[opencode] session pool: +%s (bucket=%s total=%d)", id[:16], keyBucket(key)[:8], len(b.ids))
 		}
@@ -161,8 +167,9 @@ func (p *opencodeSessionPool) addBatch(key string, ids []string) int {
 	return added
 }
 
-// Pick 取该 key 当前最"新鲜"的会话 id（最近确认可用者），无可用返回空串。
-// 探活成功方调用 Touch 续期；429 的 id 由 MarkDead 剔除。
+// Pick 取该 key 当前可用的会话 id：跳过额度冷却中的，选最近确认可用的。
+// 全部冷却时回落冷却最早到期的（仍试一次，成败由上游定）；池空返回空串。
+// 探活成功由 Touch 续期并清冷却；429 额度耗尽由 Cool 记冷却。
 func (p *opencodeSessionPool) Pick(key string) string {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -170,12 +177,22 @@ func (p *opencodeSessionPool) Pick(key string) string {
 	now := time.Now()
 	p.pruneLocked(b, now)
 	bestID, bestAt := "", time.Time{}
+	coolID, coolUntil := "", time.Time{}
 	for id, at := range b.ids {
+		if until, cooling := b.cool[id]; cooling && until.After(now) {
+			if coolID == "" || until.Before(coolUntil) {
+				coolID, coolUntil = id, until
+			}
+			continue
+		}
 		if bestID == "" || at.After(bestAt) {
 			bestID, bestAt = id, at
 		}
 	}
-	return bestID
+	if bestID != "" {
+		return bestID
+	}
+	return coolID
 }
 
 // Count 该 key 桶内的会话数（管理端点展示用）。
@@ -195,9 +212,27 @@ func (p *opencodeSessionPool) Touch(key, sessionID string) {
 	b := p.bucket(key)
 	if _, ok := b.ids[sessionID]; ok {
 		b.ids[sessionID] = time.Now()
+		delete(b.cool, sessionID)
 		p.dirty = true
 		p.saveLocked()
 	}
+}
+
+// Cool 标记某会话额度耗尽：until 前 Pick 优先跳过它。
+// 由 429 FreeUsageLimitError 的 retry-after 驱动（缺省 1h）。不落盘——重启后
+// 第一次 429 会重新标记并轮换到下一个，自愈。
+func (p *opencodeSessionPool) Cool(key, sessionID string, until time.Time) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	b := p.bucket(key)
+	if _, ok := b.ids[sessionID]; !ok {
+		return
+	}
+	if b.cool == nil {
+		b.cool = map[string]time.Time{}
+	}
+	b.cool[sessionID] = until
+	log.Printf("[opencode] session pool: cool %s until %s (bucket=%s)", sessionID[:16], until.Format("15:04:05"), keyBucket(key)[:8])
 }
 
 // MarkDead 探活 429 剔除（该 id 在上游已不可用——可能是过期会话或额度耗尽，
@@ -220,7 +255,13 @@ func (p *opencodeSessionPool) pruneLocked(b *opencodeSessions, now time.Time) {
 	for id, at := range b.ids {
 		if at.Before(deadline) {
 			delete(b.ids, id)
+			delete(b.cool, id)
 			p.dirty = true
+		}
+	}
+	for id, until := range b.cool {
+		if !until.After(now) {
+			delete(b.cool, id)
 		}
 	}
 }
@@ -258,7 +299,7 @@ func (p *opencodeSessionPool) load() {
 		return
 	}
 	for name, ids := range disk {
-		b := &opencodeSessions{ids: map[string]time.Time{}}
+		b := &opencodeSessions{ids: map[string]time.Time{}, cool: map[string]time.Time{}}
 		for id, at := range ids {
 			if validOpenCodeSessionShape(id) {
 				b.ids[id] = at
