@@ -61,14 +61,15 @@ func TestNextWakeKeepaliveOnly(t *testing.T) {
 // TestNextWakeSameInstantFiresAll 签到与保活配到同一整点时两类任务都要执行。
 func TestNextWakeSameInstantFiresAll(t *testing.T) {
 	s := New(Config{
-		CheckinHours:     []int{9, 22},
-		TravelHours:      []int{}, // 禁用旅行时点干扰（仅测签到+保活同整点）
-		ActivityHours:    []int{}, // 禁用活跃时点干扰
-		KeepaliveHours:   []int{22},
-		TravelDisabled:   true,
-		ActivityDisabled: true,
-		SchoolDisabled:   true,
-		CatDisabled:      true,
+		CheckinHours:          []int{9, 22},
+		TravelHours:           []int{}, // 禁用旅行时点干扰（仅测签到+保活同整点）
+		ActivityHours:         []int{}, // 禁用活跃时点干扰
+		KeepaliveHours:        []int{22},
+		TravelDisabled:        true,
+		ActivityDisabled:      true,
+		SchoolDisabled:        true,
+		CatDisabled:           true,
+		GlobalCheckinDisabled: true,
 	})
 	at, kinds := s.nextWake(time.Date(2026, 9, 11, 21, 30, 0, 0, time.Local))
 	if want := time.Date(2026, 9, 11, 22, 0, 0, 0, time.Local); !at.Equal(want) {
@@ -126,14 +127,15 @@ func TestNextWakeKeepaliveDisabled(t *testing.T) {
 // TestNextWakeBothDisabledNothingScheduled 七类任务都显式禁用 → 无可唤醒时点。
 func TestNextWakeBothDisabledNothingScheduled(t *testing.T) {
 	s := New(Config{
-		CheckinDisabled:   true,
-		TravelDisabled:    true,
-		ActivityDisabled:  true,
-		KeepaliveDisabled: true,
-		SchoolDisabled:    true,
-		CatDisabled:       true,
-		CheckinHours:      []int{9, 21},
-		KeepaliveHours:    []int{22},
+		CheckinDisabled:       true,
+		TravelDisabled:        true,
+		ActivityDisabled:      true,
+		KeepaliveDisabled:     true,
+		SchoolDisabled:        true,
+		CatDisabled:           true,
+		GlobalCheckinDisabled: true,
+		CheckinHours:          []int{9, 21},
+		KeepaliveHours:        []int{22},
 	})
 	at, kinds := s.nextWake(time.Now())
 	if !at.IsZero() || len(kinds) != 0 {
@@ -159,14 +161,15 @@ func TestRunAllDisabledNoSpinNoCalls(t *testing.T) {
 		BillingBaseCN: srv.URL,
 	}
 	s := New(Config{
-		Pool:              p,
-		Upstream:          up,
-		CheckinDisabled:   true,
-		TravelDisabled:    true,
-		ActivityDisabled:  true,
-		KeepaliveDisabled: true,
-		SchoolDisabled:    true,
-		CatDisabled:       true,
+		Pool:                  p,
+		Upstream:              up,
+		CheckinDisabled:       true,
+		TravelDisabled:        true,
+		ActivityDisabled:      true,
+		KeepaliveDisabled:     true,
+		SchoolDisabled:        true,
+		CatDisabled:           true,
+		GlobalCheckinDisabled: true,
 	})
 
 	ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
@@ -451,6 +454,7 @@ type checkinStub struct {
 	checkinStatus  int    // /daily-checkin HTTP 状态码（0=200）
 	refreshFail    bool   // /token/refresh 是否失败（返回 12153 session dead）
 	refreshCalls   atomic.Int32
+	checkinCalls   atomic.Int32
 	resourceRemain int64
 }
 
@@ -458,6 +462,7 @@ func (s *checkinStub) server() *httptest.Server {
 	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case strings.HasSuffix(r.URL.Path, "/daily-checkin"):
+			s.checkinCalls.Add(1)
 			if s.checkinStatus != 0 {
 				w.WriteHeader(s.checkinStatus)
 			}

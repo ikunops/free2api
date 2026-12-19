@@ -290,6 +290,9 @@ func (p *Pool) NoteSuccess(uid string) {
 		e.sessionDeadFails = 0
 		e.consecutiveFails = 0
 		e.degradeUntil = time.Time{}
+		// 成功是凭证有效的决定性证据：清掉之前体检/401 留下的失效标记。
+		e.credentialInvalid = false
+		e.credentialReason = ""
 		p.dirty.Store(true)
 	}
 }
@@ -525,7 +528,9 @@ func (p *Pool) countsDetailedForRealm(realm string) (total, healthy, cooling, di
 		// 手动停用与自动禁用同归 disabled 计数：对「多少号不参与选号」这个运维
 		// 问题二者等价，分开会让 total/healthy/cooling/disabled 不闭合。
 		// 具体是哪一种看 /status 账号级的 manual_disabled/disabled 两位。
-		case e.disabled || e.manualDisabled:
+		case e.disabled || e.manualDisabled || e.credentialInvalid:
+			// 凭证失效同样不参与选号，与禁用同归 disabled 计数（不能归 cooling：
+			// 它不会自然到期）。具体是哪种看 /status 的 disabled / credential_invalid。
 			disabled++
 		case !e.healthy(now):
 			cooling++

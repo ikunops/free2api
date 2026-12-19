@@ -43,6 +43,10 @@ func main() {
 	// 纯 CN 部署无 global 账号时此开关无影响（账号 realm 全 cn → 全走 CN base）。
 	up.GlobalEnabled = true
 
+	// 刷新所有权：账本里的号归 wb-switch 刷新，signin 不抢刷（refresh_token 一次性，
+	// 谁先刷另一边就作废）。账本不存在/已陈旧 → 不归它管，照常刷新。
+	owned, ledgerUnreadable := wbSwitchOwnedUIDs()
+
 	var rows []row
 	okN, alreadyN, failN := 0, 0, 0
 	for _, f := range files {
@@ -64,8 +68,15 @@ func main() {
 		a.FilePath = f
 		r.uid, r.nick = a.UID, a.Nickname
 
-		// refresh 过期 token
-		if a.NeedsRefresh(2 * 3600) {
+		// producer 门控：非 WorkBuddy 号（zcode/opencode/kilo/qoder）没有签到体系，跳过。
+		if p := strings.ToLower(strings.TrimSpace(a.Producer())); p != "" && p != "workbuddy" {
+			r.status, r.detail = "SKIP", "非 WorkBuddy 账号（无签到体系）"
+			rows = append(rows, r)
+			continue
+		}
+
+		// refresh 过期 token（归 wb-switch 维护的号不抢刷，直接用现有令牌签到）
+		if a.NeedsRefresh(2*3600) && !(ledgerUnreadable || owned[a.UID]) {
 			if err := up.RefreshToken(a); err != nil {
 				r.status = refreshStatusOf(err)
 				r.detail = "refresh: " + short(err.Error())
@@ -78,6 +89,8 @@ func main() {
 			if err := a.SaveAtomic(); err != nil {
 				log.Printf("signin %s save: %v", a.UID, err)
 			}
+		} else if a.NeedsRefresh(2 * 3600) {
+			log.Printf("signin %s: 登录态由 wb-switch 维护（owner=external），跳过刷新，避免 refresh_token 互踢", a.UID)
 		}
 
 		err = up.DailyCheckin(a)

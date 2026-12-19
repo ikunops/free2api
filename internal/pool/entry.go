@@ -241,6 +241,12 @@ func (e *entry) healthy(now time.Time) bool {
 	if e.disabled || e.manualDisabled {
 		return false
 	}
+	// credentialInvalid：上游已明确拒绝这把凭证（体检/请求 401/403，或 wb-switch
+	// 标了 needs_relogin）。它不是冷却——到点也不会自己好，只能重新登录/换新令牌；
+	// 放进 healthy 统一口径后，Pick / healthz / 统计都会自动把它排除。
+	if e.credentialInvalid {
+		return false
+	}
 	if !e.until.IsZero() && now.Before(e.until) {
 		return false
 	}
@@ -262,7 +268,7 @@ func (e *entry) healthy(now time.Time) bool {
 // 冷却内才放行），探活存在性语义与选号在豁免账号上口径一致。
 // 调用方负责 now 与冷却有效性的判断（本方法只看形态，不看冷却是否已过期）。
 func (e *entry) modelExempt() bool {
-	return len(e.modelCooldowns) > 0 &&
+	return len(e.modelCooldowns) > 0 && !e.credentialInvalid &&
 		!e.disabled && !e.manualDisabled && e.breakerUntil.IsZero()
 }
 

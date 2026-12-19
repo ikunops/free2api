@@ -295,3 +295,10 @@ func TestListGrowthMarketExpertsRejectsEmptyMarket(t *testing.T) {
 		t.Fatalf("empty market err=%v", err)
 	}
 }
+
+func TestGrowthDesktopFingerprintVersion(t *testing.T) {
+	fp := growthDesktopFingerprint(&auth.Auth{UID: "u1"})
+	if fp["ideVersion"] != "5.12.3" || fp["extVersion"] != "5.12.3" {
+		t.Fatalf("desktop fingerprint version=%v/%v want 5.12.3", fp["ideVersion"], fp["extVersion"])
+	}
+}

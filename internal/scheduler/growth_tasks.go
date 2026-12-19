@@ -110,6 +110,17 @@ var growthClaimDelay = 800 * time.Millisecond
 // growthTaskMu 串行化手动与定时成长任务扫描，避免同一账号同时被扫两遍。
 var growthTaskMu sync.Mutex
 
+// growthUnknownLogged 防止每轮扫描重复刷同一条未适配任务告警（按 task_code+name 去重）。
+var growthUnknownLogged sync.Map
+
+func growthLogUnknownTaskOnce(t upstream.GrowthTask) {
+	key := t.TaskCode + "\x00" + t.TaskName
+	if _, loaded := growthUnknownLogged.LoadOrStore(key, struct{}{}); loaded {
+		return
+	}
+	log.Printf("WARN: growth task has no executor (manual fallback): code=%s name=%s", t.TaskCode, t.TaskName)
+}
+
 // ScanGrowthTasks 扫描全部 CN WorkBuddy 账号的普通任务与小程序任务。
 // 只读，不写上游。global 账号不参与 CN 任务中心，直接跳过。
 func (s *Scheduler) ScanGrowthTasks(ctx context.Context) GrowthScanResult {
@@ -153,7 +164,13 @@ func (s *Scheduler) scanGrowthTasksLocked(ctx context.Context) GrowthScanResult 
 				row.Tasks = tasks
 				for _, t := range tasks {
 					ex := growthExecutorForTask(t)
-					if ex == nil || t.AcceptStatus == "claimed" {
+					if ex == nil {
+						if t.AcceptStatus != "claimed" && t.AcceptStatus != "completed" && !growthIsKnownManualTaskCode(t.TaskCode) {
+							growthLogUnknownTaskOnce(t)
+						}
+						continue
+					}
+					if t.AcceptStatus == "claimed" {
 						continue
 					}
 					if !growthExecutorMatchesPlatform(ex, platform) {
@@ -390,6 +407,16 @@ type growthSummaryTask struct {
 	HasReward    bool                    `json:"has_reward,omitempty"`
 }
 
+// growthUnknownTask 是上游下发、但没有匹配执行器且不在已知人工任务清单里的任务。
+// 它不会自动执行，只用于提示“任务码可能变了/出现新任务”，避免自动能力静默失效。
+type growthUnknownTask struct {
+	TaskCode string `json:"task_code"`
+	TaskName string `json:"task_name"`
+	TaskDesc string `json:"task_desc,omitempty"`
+	Platform string `json:"platform,omitempty"`
+	Accounts int    `json:"accounts"`
+}
+
 type growthSummaryAccount struct {
 	UID             string              `json:"uid"`
 	Nickname        string              `json:"nickname"`
@@ -418,7 +445,12 @@ func GrowthTaskSummary(res GrowthScanResult) map[string]any {
 		platforms map[string]string
 		done      map[string]bool
 	}
+	type unknownState struct {
+		task     growthUnknownTask
+		accounts map[string]bool
+	}
 	byUID := map[string]*accState{}
+	unknownByCode := map[string]*unknownState{}
 	for _, acct := range res.Accounts {
 		if acct.Realm == "global" {
 			continue
@@ -477,6 +509,17 @@ func GrowthTaskSummary(res GrowthScanResult) map[string]any {
 				action = "claim"
 			case ex != nil && growthExecutorMatchesPlatform(ex, growthPlatformFromLabel(acct.Platform)):
 				action = "run"
+			}
+			if action == "manual" && ex == nil && !growthIsKnownManualTaskCode(t.TaskCode) {
+				u := unknownByCode[t.TaskCode]
+				if u == nil {
+					u = &unknownState{
+						task:     growthUnknownTask{TaskCode: t.TaskCode, TaskName: t.TaskName, TaskDesc: t.TaskDesc, Platform: acct.Platform},
+						accounts: map[string]bool{},
+					}
+					unknownByCode[t.TaskCode] = u
+				}
+				u.accounts[acct.UID] = true
 			}
 			item := growthSummaryTask{
 				TaskCode: t.TaskCode, TaskName: t.TaskName, TaskDesc: t.TaskDesc,
@@ -539,10 +582,16 @@ func GrowthTaskSummary(res GrowthScanResult) map[string]any {
 	for _, acc := range accounts {
 		done += acc.Done
 	}
+	unknownTasks := make([]growthUnknownTask, 0, len(unknownByCode))
+	for _, u := range unknownByCode {
+		u.task.Accounts = len(u.accounts)
+		unknownTasks = append(unknownTasks, u.task)
+	}
+	sort.Slice(unknownTasks, func(i, j int) bool { return unknownTasks[i].TaskCode < unknownTasks[j].TaskCode })
 	return map[string]any{
 		"scanned_at": res.ScannedAt, "done": done, "pending": pending, "can_help": canHelp,
 		"manual": manual, "claimable": claimable, "accounts": accounts, "error": res.Error,
-		"executor_codes": GrowthExecutorCodes(),
+		"executor_codes": GrowthExecutorCodes(), "unknown_tasks": unknownTasks,
 	}
 }
 

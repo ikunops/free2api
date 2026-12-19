@@ -58,12 +58,29 @@ PATH_CHAT           = "/v2/chat/completions"
 CLIENT_UA = "CLI/2.63.2 CodeBuddy/2.63.2"
 
 
+def _producer_of(d: dict) -> str:
+    """取账号 producer（小写）。兼容顶层与嵌套形（auth.producer）。空 = 老凭证（workbuddy）。"""
+    p = d.get("producer")
+    if not p and isinstance(d.get("auth"), dict):
+        p = d["auth"].get("producer")
+    return str(p or "").strip().lower()
+
+
 def load_auth(uid_or_file: str) -> dict:
     """从 auths/ 加载账号凭证，uid_or_file 为 uid 前缀或 auths 文件名。
 
     返回 {token, uid, domain, nick, file, realm} 六元组。
     realm 读取兼容嵌套形（`auth.realm`，login.sh --realm=global 落盘形态）与
     扁平形（顶层 `realm`）；两种都缺省 → "cn"（老 CN 凭证零回归）。
+
+    落盘形态兼容两种（2026-12-19 修复）：
+      - 嵌套形：{auth:{accessToken,...}, account:{uid,nickname}}（login.sh / 老账本导出）
+      - 扁平形：顶层 accessToken/refreshToken/uid/nickname/domain/realm/producer
+        （free2api autosync / 导入器写出的新格式——以前只认嵌套形，导致 autosync
+        写过一次之后 8 个号全部被判 "not a workbuddy auth file"，开学季/夜猫子脚本
+        静默加载 0 个账号）
+    非 WorkBuddy 来源（producer 非空且 != workbuddy，如 zcode/qoder/opencode/kilo）
+    明确抛 SystemExit 跳过，不参与 CN 任务。
     """
     if os.path.sep in uid_or_file or uid_or_file.endswith(".json"):
         p = uid_or_file
@@ -73,35 +90,73 @@ def load_auth(uid_or_file: str) -> dict:
         pre = uid_or_file
         hits = [h for h in glob.glob(os.path.join(AUTHS, f"workbuddy-{pre}*.json"))
                 if not os.path.basename(h).startswith("workbuddy-zcode-")]
+        hits = [h for h in hits if _producer_of(_safe_json(h) or {}) in ("", "workbuddy")]
         if not hits:
             raise SystemExit(f"no auth for {pre}")
         p = hits[0]
     # encoding="utf-8" 必须显式指定：Windows 上 open() 默认用 locale 代码页
     # （中文系统为 GBK），而 auth 文件是 UTF-8 写入的，非 ASCII 昵称会触发
     # UnicodeDecodeError，使所有脚本类任务（school/cat/trial 等）直接中断。
-    d = json.load(open(p, encoding="utf-8"))
-    # 兼容两种落盘形态：嵌套形（WorkBuddy 账本导出，auth+account）与扁平形
-    # （zcode 等非 WorkBuddy 来源，token/uid 直接在顶层）。扁平形没有 CN 任务
-    # 中心概念，明确报错跳过而不是 KeyError 崩掉整批（KeyError 不是 SystemExit，
-    # 调用方的 except 拦不住）。
-    if "auth" not in d or "account" not in d:
-        raise SystemExit(f"not a workbuddy auth file (flat/{d.get('producer') or 'unknown'} form): "
-                         f"{os.path.basename(p)}")
-    a, acc = d["auth"], d["account"]
-    realm = a.get("realm") or d.get("realm") or ""
-    return {"token": a["accessToken"], "domain": a.get("domain") or "",
-            "uid": acc["uid"], "nick": acc.get("nickname", ""),
+    try:
+        d = json.load(open(p, encoding="utf-8"))
+    except Exception as e:
+        raise SystemExit(f"invalid auth json {os.path.basename(p)}: {e}")
+    if not isinstance(d, dict):
+        raise SystemExit(f"invalid auth file (not an object): {os.path.basename(p)}")
+    prod = _producer_of(d)
+    if prod not in ("", "workbuddy"):
+        raise SystemExit(f"not a workbuddy auth file (producer={prod}): {os.path.basename(p)}")
+    if isinstance(d.get("auth"), dict) and isinstance(d.get("account"), dict):
+        # 嵌套形（login.sh / 老账本导出）
+        a, acc = d["auth"], d["account"]
+        realm = a.get("realm") or d.get("realm") or ""
+        token = a.get("accessToken") or a.get("access_token") or ""
+        uid = acc.get("uid") or ""
+        domain = a.get("domain") or ""
+        nick = acc.get("nickname", "")
+    else:
+        # 扁平形（free2api autosync / 导入器写出的格式，camelCase 为主，顺手兼容 snake_case）
+        realm = d.get("realm") or ""
+        token = d.get("accessToken") or d.get("access_token") or ""
+        uid = d.get("uid") or ""
+        domain = d.get("domain") or ""
+        nick = d.get("nickname") or ""
+    if not token or not uid:
+        raise SystemExit(f"invalid workbuddy auth file (missing accessToken/uid): {os.path.basename(p)}")
+    return {"token": token, "domain": domain,
+            "uid": uid, "nick": nick,
             "file": os.path.basename(p), "realm": realm}
 
 
-def iter_auth_files() -> list:
-    """列出可参与 CN 任务的账号文件（workbuddy-*.json，排除 workbuddy-zcode-*）。
+def _safe_json(p: str):
+    """读 JSON；失败返回 None（不抛异常，供过滤/探测用）。"""
+    try:
+        with open(p, encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return None
 
-    zcode 号走 api.z.ai 上游、没有 WorkBuddy 成长任务中心，且落盘是扁平形，
-    混进来只会让 load_auth 抛错、中断整批（实测 KeyError: 'auth'）。
+
+def iter_auth_files() -> list:
+    """列出可参与 CN 任务的账号文件（workbuddy-*.json，排除非 WorkBuddy 来源）。
+
+    排除两类：
+      - workbuddy-zcode-*（zcode 号走 api.z.ai 上游，扁平形，以前靠前缀排除）
+      - producer 非空且 != workbuddy 的任何文件（workbuddy-qoder-*、
+        workbuddy-opencode-*、workbuddy-kilo-anonymous 等——以前只按前缀排除了
+        zcode，这些号被当 CN 任务账号加载，要么报错要么打 401 计 fail）
+    解析失败的文件保留在列表里，交给 load_auth 报出明确错误。
     """
-    return [p for p in sorted(glob.glob(AUTHS + "/workbuddy-*.json"))
-            if not os.path.basename(p).startswith("workbuddy-zcode-")]
+    out = []
+    for p in sorted(glob.glob(AUTHS + "/workbuddy-*.json")):
+        base = os.path.basename(p)
+        if base.startswith("workbuddy-zcode-"):
+            continue
+        d = _safe_json(p)
+        if isinstance(d, dict) and _producer_of(d) not in ("", "workbuddy"):
+            continue
+        out.append(p)
+    return out
 
 
 def auth_is_global(auth: dict) -> bool:

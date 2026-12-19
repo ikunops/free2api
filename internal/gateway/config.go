@@ -46,6 +46,10 @@ type Config struct {
 	Source struct {
 		// WBLedgerPath WorkBuddy Switch 账本路径；空 = ~/.wb-switch/accounts.json。
 		WBLedgerPath string `json:"wb_ledger_path"`
+		// WBLedgerStaleAfter 账本超过多久没更新就视为 wb-switch 已不再使用，网关自动
+		// 接管 WorkBuddy 账号的刷新（不需要用户手动删 ~/.wb-switch 或改 refresh_disabled）。
+		// 格式同 time.ParseDuration（默认 "168h" = 7 天；"0" 关闭陈旧接管）。
+		WBLedgerStaleAfter string `json:"wb_ledger_stale_after"`
 		// ZCodeDir zcode-switch 账号目录；空 = ~/.zcode-switch/accounts。
 		ZCodeDir string `json:"zcode_dir"`
 		// ZCodeAppDir ZCode 应用登录态目录；空 = ~/.zcode/v2。
@@ -53,6 +57,9 @@ type Config struct {
 		ZCodeAppDir string `json:"zcode_app_dir"`
 		// OpenCodeAuthPath OpenCode CLI/TUI 的 auth.json；空 = ~/.local/share/opencode/auth.json。
 		OpenCodeAuthPath string `json:"opencode_auth_path"`
+		// OpenCodeKeysPath OpenCode Zen 多 key 文件（一行一把，# 注释）；
+		// 空 = <auth_dir 的上级>/data/opencode-keys.txt（如 demo/data/opencode-keys.txt）。
+		OpenCodeKeysPath string `json:"opencode_keys_path"`
 		// WbDeskAuthDir WorkBuddy 桌面端登录态目录（CodeBuddyExtension/.../auth）；
 		// 空 = 按平台取缺省（Windows 用 %LOCALAPPDATA%）。该目录里是 CN 与国际版
 		// 客户端写下的 .info 快照，5.6.2 起字段级加密、由网关自行解密。
@@ -215,6 +222,8 @@ type Config struct {
 	// ModelCatalogRefreshDur 解析后的目录周期刷新间隔（features.model_catalog_refresh，
 	// 默认 30m；0 = 关闭周期刷新）。
 	ModelCatalogRefreshDur time.Duration `json:"-"`
+	// WBLedgerStaleAfterDur source.wb_ledger_stale_after 解析结果（默认 168h；0=关闭）。
+	WBLedgerStaleAfterDur time.Duration `json:"-"`
 }
 
 // Default 默认配置。
@@ -272,6 +281,9 @@ func Default() *Config {
 	c.SessionSticky.Enabled = true
 	c.SessionSticky.TTL = "30m"
 	c.SessionSticky.GCInterval = "5m"
+	// wb-switch 账本陈旧阈值默认 7 天：wb-switch 的 lazy_refresh（24h）会日更账本；
+	// 7 天没动说明已停用。refresh_token 有效期约 30 天，7 天后接管仍来得及刷。
+	c.Source.WBLedgerStaleAfter = "168h"
 	return c
 }
 
@@ -511,6 +523,17 @@ func (c *Config) normalize() error {
 	}
 	if c.ModelCatalogRefreshDur < 0 {
 		c.ModelCatalogRefreshDur = 0
+	}
+	// wb-switch 账本陈旧阈值（source.wb_ledger_stale_after）：空值回落默认 168h；
+	// "0" 是合法值（关闭陈旧接管：账本存在就永远 external）；负值钳 0 同关闭。
+	if c.Source.WBLedgerStaleAfter == "" {
+		c.Source.WBLedgerStaleAfter = "168h"
+	}
+	if c.WBLedgerStaleAfterDur, err = time.ParseDuration(c.Source.WBLedgerStaleAfter); err != nil {
+		return fmt.Errorf("source.wb_ledger_stale_after: %w", err)
+	}
+	if c.WBLedgerStaleAfterDur < 0 {
+		c.WBLedgerStaleAfterDur = 0
 	}
 	if c.Upstream.TimeoutSeconds <= 0 {
 		c.Upstream.TimeoutSeconds = 120

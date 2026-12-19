@@ -24,11 +24,13 @@ import (
 
 // scheduleTaskView 单个定时任务在页面上的形态。
 type scheduleTaskView struct {
-	Key     string `json:"key"`     // checkin / travel / activity / keepalive / school / cat / growth
+	Key     string `json:"key"`     // checkin / global_checkin / travel / activity / keepalive / school / cat / growth
 	Name    string `json:"name"`    // 中文名
 	Enabled bool   `json:"enabled"` // 是否启用
-	Hours   []int  `json:"hours"`   // 触发整点
-	Note    string `json:"note"`    // 一句话说明
+	Hours   []int  `json:"hours"`   // 触发小时
+	// Minute 触发分钟（仅 global_checkin 用，其余为 0 = 整点）。
+	Minute int    `json:"minute,omitempty"`
+	Note   string `json:"note"` // 一句话说明
 	// ReportCount 仅活跃上报用（每号每次上报条数），其余为 0。
 	ReportCount int `json:"report_count,omitempty"`
 	// Explicit 该开关是否在 config.json 里被显式写过（false = 用内置默认）。
@@ -41,6 +43,7 @@ type scheduleTaskView struct {
 func defaultScheduleTasks() []scheduleTaskView {
 	return []scheduleTaskView{
 		{Key: "checkin", Name: "每日签到", Enabled: true, Hours: []int{9, 21}, Note: "签到 + 余额查询解冻"},
+		{Key: "global_checkin", Name: "WBA 每日签到", Enabled: true, Hours: []int{0}, Minute: 30, Note: "仅 realm=global（WorkBuddy AI）；默认 00:30，启动时补签 + 余额解冻"},
 		{Key: "travel", Name: "猫猫旅行", Enabled: true, Hours: []int{9, 21}, Note: "独立排程：领养 / 派出 / 领奖"},
 		{Key: "activity", Name: "活跃上报", Enabled: true, Hours: []int{10}, Note: "点亮连登 + 补满领猫对话门槛", ReportCount: 5},
 		{Key: "keepalive", Name: "Token 保活", Enabled: true, Hours: []int{22}, Note: "刷新 access token，避免掉线"},
@@ -50,9 +53,9 @@ func defaultScheduleTasks() []scheduleTaskView {
 	}
 }
 
-// scheduleKeys 七个任务的键，与 config.Schedule 的 JSON 字段一一对应。
-// hoursKey = "<key>_hours"，enabledKey = "<key>_enabled"。
-var scheduleKeys = []string{"checkin", "travel", "activity", "keepalive", "school", "cat", "growth"}
+// scheduleKeys 八个任务的键，与 config.Schedule 的 JSON 字段一一对应。
+// hoursKey = "<key>_hours"，enabledKey = "<key>_enabled"；global_checkin 另有 "<key>_minute"。
+var scheduleKeys = []string{"checkin", "global_checkin", "travel", "activity", "keepalive", "school", "cat", "growth"}
 
 // readScheduleConfig 读 config.json 的 schedule 段（原始 JSON），返回解析后的
 // map 与「config.json 里有没有 schedule 段」两个信息。读不到时 map 为 nil。
@@ -110,6 +113,11 @@ func (h *Handler) scheduleView() map[string]any {
 					if len(hours) > 0 {
 						t.Hours = hours
 					}
+				}
+			}
+			if v, ok := cfg[t.Key+"_minute"]; ok {
+				if f, ok := v.(float64); ok && f >= 0 && f <= 59 {
+					t.Minute = int(f)
 				}
 			}
 		}

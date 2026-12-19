@@ -154,9 +154,12 @@ func TestReadWBSwitchLedger(t *testing.T) {
 	if err := os.WriteFile(p, []byte(raw), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	accs, err := readWBSwitchLedger(p)
+	accs, mod, err := readWBSwitchLedger(p)
 	if err != nil {
 		t.Fatalf("读取失败: %v", err)
+	}
+	if mod.IsZero() {
+		t.Fatal("账本存在时 modTime 不应为零值")
 	}
 	if len(accs) != 2 {
 		t.Fatalf("账号数=%d want 2", len(accs))
@@ -187,7 +190,7 @@ func TestReadWBSwitchLedgerArrayShape(t *testing.T) {
 	if err := os.WriteFile(p, []byte(raw), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	accs, err := readWBSwitchLedger(p)
+	accs, _, err := readWBSwitchLedger(p)
 	if err != nil {
 		t.Fatalf("数组形态读取失败: %v", err)
 	}
@@ -292,5 +295,83 @@ func TestAutosyncSkipsProbingRiskFlaggedAccount(t *testing.T) {
 	}
 	if r.written != 0 {
 		t.Fatalf("written=%d，不应覆盖", r.written)
+	}
+}
+
+// TestReadWBSwitchLedgerMissingIsNotError 账本不存在（没装/已卸载 wb-switch）→
+// 空结果 + 零 modTime + 无错误，autosync 来源不应因此报 WARN 或被暂停。
+func TestReadWBSwitchLedgerMissingIsNotError(t *testing.T) {
+	accs, mod, err := readWBSwitchLedger(filepath.Join(t.TempDir(), "nope.json"))
+	if err != nil {
+		t.Fatalf("账本不存在不应报错: %v", err)
+	}
+	if len(accs) != 0 || !mod.IsZero() {
+		t.Fatalf("accs=%v mod=%v want 空 + 零值", accs, mod)
+	}
+}
+
+// TestReadWBSwitchLedgerNeedsRelogin 账本的 needs_relogin 标记要读出来。
+func TestReadWBSwitchLedgerNeedsRelogin(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "accounts.json")
+	raw := `[{"uid":"u1","nickname":"A","variant":"cn","access_token":"tok1","refresh_token":"rt1","expiresAt":1800000000,"needs_relogin":true},
+	        {"uid":"u2","nickname":"B","variant":"cn","access_token":"tok2","refresh_token":"rt2","expiresAt":1800000000}]`
+	if err := os.WriteFile(p, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	accs, _, err := readWBSwitchLedger(p)
+	if err != nil {
+		t.Fatalf("读取失败: %v", err)
+	}
+	byUID := map[string]autosyncAccount{}
+	for _, a := range accs {
+		byUID[a.UID] = a
+	}
+	if !byUID["u1"].NeedsRelogin {
+		t.Errorf("u1 应标记 NeedsRelogin")
+	}
+	if byUID["u2"].NeedsRelogin {
+		t.Errorf("u2 不应标记 NeedsRelogin")
+	}
+}
+
+// TestAutosyncSkipsNeedsReloginAccount 来源自己标了登录失效（wb-switch needs_relogin）→
+// 不探测、不覆盖，连 Upstream 都不应被调用。
+func TestAutosyncSkipsNeedsReloginAccount(t *testing.T) {
+	dir := t.TempDir()
+	a := &auth.Auth{UID: "u1", AccessToken: "pool-token", Domain: "www.codebuddy.cn", ExpiresAt: 1000000000}
+	p := testPoolWith(a)
+	probes := 0
+	up := &upstream.Client{HTTP: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		probes++
+		return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": []string{"application/json"}},
+			Body: io.NopCloser(strings.NewReader(`{"code":0,"data":{"accounts":[]}}`))}, nil
+	})}}
+	h := NewHandler(Config{Pool: p, AuthDir: dir, Upstream: up})
+	r := newAutosyncRunner(h, 0)
+	r.syncOne("wb-switch", autosyncAccount{
+		UID: "u1", AccessToken: "revoked-token", RefreshToken: "rt", Domain: "www.codebuddy.cn",
+		ExpiresAt: 2000000000, Producer: "workbuddy", NeedsRelogin: true,
+	})
+	if probes != 0 || r.written != 0 || r.skipped != 1 {
+		t.Fatalf("probes=%d written=%d skipped=%d，needs_relogin 的账号应直接跳过", probes, r.written, r.skipped)
+	}
+}
+
+// TestAutosyncWBSwitchOverridesRecentlyServing wb-switch 是 owner=external 账号的权威
+// 凭证库：池里账号刚成功过也要跟上账本的新令牌（仍然要过 verify）。此前 24h 守卫把
+// wb-switch 的更新也挡了，池里旧令牌一直换不上。
+func TestAutosyncWBSwitchOverridesRecentlyServing(t *testing.T) {
+	dir := t.TempDir()
+	a := &auth.Auth{UID: "u1", AccessToken: "old-token", Domain: "www.codebuddy.cn", ExpiresAt: 1000000000}
+	p := testPoolWith(a)
+	p.NoteSuccess("u1") // 池里刚成功过 → 对 wb-switch 来源也应照常覆盖
+	h := NewHandler(Config{Pool: p, AuthDir: dir, Upstream: autosyncTestUpstream(t, "new-token")})
+	r := newAutosyncRunner(h, 0)
+	r.syncOne("wb-switch", autosyncAccount{
+		UID: "u1", AccessToken: "new-token", RefreshToken: "rt", Domain: "www.codebuddy.cn",
+		ExpiresAt: 2000000000, Producer: "workbuddy",
+	})
+	if r.written != 1 {
+		t.Fatalf("written=%d，wb-switch 来源不应被 24h 成功守卫挡住", r.written)
 	}
 }
