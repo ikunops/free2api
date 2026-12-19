@@ -319,7 +319,17 @@ func (p *Pool) SyncToDir(auths []*auth.Auth) {
 // 调用方必须已持有 p.mu；Add 与 SyncToDir 共用此 upsert 逻辑。
 func (p *Pool) upsertLocked(a *auth.Auth) {
 	if e, ok := p.byUID[a.UID]; ok {
+		oldTok := ""
+		if e.a != nil {
+			oldTok = e.a.AccessTokenValue()
+		}
 		e.a = a // 保留 credits/cooling 状态
+		// 换了新令牌（重登 / 来源同步）：之前那把凭证的失效判定不再适用，自动恢复可选。
+		if e.credentialInvalid && oldTok != "" && a.AccessTokenValue() != oldTok {
+			e.credentialInvalid = false
+			e.credentialReason = ""
+			p.dirty.Store(true)
+		}
 		return
 	}
 	p.byUID[a.UID] = &entry{a: a}

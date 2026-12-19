@@ -30,6 +30,15 @@ func TestDefaultScheduleActivityCount(t *testing.T) {
 	if !s.SchoolEnabled || !s.CatEnabled || s.GrowthEnabled {
 		t.Errorf("school/cat switches must default true: %+v", s)
 	}
+	if len(s.GlobalCheckinHours) != 1 || s.GlobalCheckinHours[0] != 0 {
+		t.Errorf("global_checkin_hours=%v want [0]", s.GlobalCheckinHours)
+	}
+	if s.GlobalCheckinMinute != 30 {
+		t.Errorf("global_checkin_minute=%d want 30", s.GlobalCheckinMinute)
+	}
+	if !s.GlobalCheckinEnabled {
+		t.Errorf("global_checkin_enabled must default true: %+v", s)
+	}
 }
 
 // TestNormalizeScheduleThreeStates 缺省/显式 0/显式 N 三态默认值：
@@ -84,13 +93,16 @@ func TestNormalizeScheduleEmptyHoursFallback(t *testing.T) {
 	if len(s.CatHours) != 1 || s.CatHours[0] != 1 {
 		t.Errorf("cat_hours=%v want [1]", s.CatHours)
 	}
+	if len(s.GlobalCheckinHours) != 1 || s.GlobalCheckinHours[0] != 0 {
+		t.Errorf("global_checkin_hours=%v want [0]", s.GlobalCheckinHours)
+	}
 }
 
 // TestNormalizeScheduleInvalidHour 非法小时快速失败并指向正确开关。
 func TestNormalizeScheduleInvalidHour(t *testing.T) {
 	cases := []struct {
-		s           Schedule
-		wantSwitch  string
+		s          Schedule
+		wantSwitch string
 	}{
 		{Schedule{CheckinHours: []int{25}}, "checkin_enabled"},
 		{Schedule{CheckinHours: []int{-1}}, "checkin_enabled"},
@@ -102,6 +114,8 @@ func TestNormalizeScheduleInvalidHour(t *testing.T) {
 		{Schedule{CatHours: []int{24}}, "cat_enabled"},
 		{Schedule{CatHours: []int{-1}}, "cat_enabled"},
 		{Schedule{GrowthHours: []int{24}}, "growth_enabled"},
+		{Schedule{GlobalCheckinHours: []int{24}}, "global_checkin_enabled"},
+		{Schedule{GlobalCheckinHours: []int{-1}}, "global_checkin_enabled"},
 	}
 	for _, tc := range cases {
 		err := tc.s.Normalize()
@@ -111,6 +125,31 @@ func TestNormalizeScheduleInvalidHour(t *testing.T) {
 		}
 		if !strings.Contains(err.Error(), tc.wantSwitch) {
 			t.Errorf("error %q should point at schedule.%s", err.Error(), tc.wantSwitch)
+		}
+	}
+}
+
+func TestNormalizeScheduleGlobalCheckinMinute(t *testing.T) {
+	for _, minute := range []int{-1, 60, 99} {
+		s := DefaultSchedule()
+		s.GlobalCheckinMinute = minute
+		err := s.Normalize()
+		if err == nil {
+			t.Errorf("minute=%d want error", minute)
+			continue
+		}
+		if !strings.Contains(err.Error(), "global_checkin_enabled") {
+			t.Errorf("minute=%d error %q should point at schedule.global_checkin_enabled", minute, err.Error())
+		}
+	}
+	for _, minute := range []int{0, 30, 59} {
+		s := DefaultSchedule()
+		s.GlobalCheckinMinute = minute
+		if err := s.Normalize(); err != nil {
+			t.Errorf("minute=%d unexpected error: %v", minute, err)
+		}
+		if s.GlobalCheckinMinute != minute {
+			t.Errorf("minute=%d changed to %d", minute, s.GlobalCheckinMinute)
 		}
 	}
 }

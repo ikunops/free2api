@@ -2005,7 +2005,7 @@ function panelFile(d){
         '<div class="hint">会记进来源台账。</div></div>' +
     '</div>' +
     '<div class="field"><label class="f">账号 JSON（数组或对象都行）</label>' +
-      '<textarea id="pasteBox" placeholder="粘贴 wb-switch 条目 / auth 扁平形 / 插件 OAuth 嵌套形，三种形状都认"></textarea>' +
+      '<textarea id="pasteBox" placeholder="粘贴 wb-switch 条目 / auth 扁平形 / 插件 OAuth 嵌套形，三种形状都认；每行一把 oc_sk_... 会按 OpenCode Zen 多 key 导入"></textarea>' +
       '<div class="hint">导入成功后落盘并热加载号池。</div></div>' +
     '<div class="row"><button class="btn pri" data-action="import-paste">导入到号池</button>' +
       '<button class="btn" data-action="pick-file">选本地文件</button>' +
@@ -2329,7 +2329,7 @@ function realmTags(a){
   return a.realm ? ' <span class="tag">' + esc(a.realm) + '</span>' : "";
 }
 function acctReason(a){
-  var r = a.reason || a.manual_reason || a.disabled_reason || "";
+  var r = a.credential_reason || a.reason || a.manual_reason || a.disabled_reason || "";
   // 余额查不到时把上游给的原因落到这一列：账号可用但余额读不出来，
   // 是配置/网络问题（如国际版号被按 CN 路由），不能只显示一个「查不到」。
   if (!r){
@@ -2367,6 +2367,7 @@ function acctActions(a){
 function sec(ts){ return ts > 1e11 ? Math.round(ts / 1000) : ts; }
 
 function acctLost(a){
+  if (a.credential_invalid) return true;
   return !!(a.disabled && /12153|401|session|登录|token|refresh|credential|re-login/i.test(a.disabled_reason || ""));
 }
 
@@ -2436,6 +2437,7 @@ function acctView(a){
   if (o && o.method) v.origin = o.method;
   var cr = acctCredits(a);
   v.credits = cr.n; v.creditNote = cr.note; v.packs = cr.packs; v.plan = cr.plan; v.unit = cr.unit;
+  if (lost){ v.credits = null; v.creditNote = "登录失效，读不到"; v.packs = []; }
   // 长期密钥的号没有 token 到期，能回答「用到什么时候」的只有套餐有效期——标明口径。
   var planTs = c && sec(c.expires_at);
   if (!v.exp && planTs){ v.planTs = planTs; v.exp = planTs; }
@@ -2505,7 +2507,7 @@ function poolRow(a){
   else if(a.run==="disabled") act+='<button class="btn tiny" type="button" data-action="acct" data-op="revive" data-uid="'+a.uid+'" title="清掉禁用标记，重新放回池子">'+svg("undo")+'复活</button>';
   else act+='<button class="btn tiny" type="button" data-action="acct" data-op="disable" data-uid="'+a.uid+'" title="手动把这个号移出池子，不再承接请求">'+svg("ban")+'停用</button>';
   act+='<button class="icbtn ghost" type="button" aria-haspopup="menu" aria-expanded="false" aria-label="更多操作：'+esc(a.nick)+'" data-menu="'+a.uid+'">'+dots()+'</button>';
-  return '<tr data-uid="'+a.uid+'"'+((a.run==="disabled"||a.run==="off")?' class="dim"':'')+'>'+
+  return '<tr data-uid="'+a.uid+'"'+((relogin||a.run==="disabled"||a.run==="off")?' class="dim"':'')+'>'+
     name+client+
     '<td class="mcell">'+modelCell(a)+'</td>'+credit+exp+run+
     '<td class="num"><span class="mono">'+a.okCount.toLocaleString("zh-CN")+'</span> / '+(a.fail?'<span class="bad">'+a.fail+'</span>':"0")+'</td>'+
@@ -2514,7 +2516,9 @@ function poolRow(a){
 
 function poolMenuItems(v){
   var a = v.a, relogin = v.login === "relogin", caps = poolCaps(), it = [];
-  if (caps.refresh && !relogin && !v.keyClient) it.push(["refresh", "刷新凭证", "马上向上游换一个新的访问凭证", "key", 0]);
+  var external = a && a.refresh_owner === "external";   // 登录态由 wb-switch 维护，网关不抢刷
+  if (caps.refresh && !relogin && !v.keyClient && !external) it.push(["refresh", "刷新凭证", "马上向上游换一个新的访问凭证", "key", 0]);
+  if (external) it.push(["refresh-ext", "由 wb-switch 刷新", "该号登录态由 wb-switch 维护；停用 wb-switch 后账本消失或超过 7 天未更新，网关会自动接管刷新", "key", 0]);
   if (caps.checkin && v.client === "workbuddy" && !relogin) it.push(["signin", "立即签到", "今天手动签到一次，顺便查最新余额", "signin", 0]);
   if (v.local && !relogin) it.push(["recover", "从本机登录态更新", "本机有一份不一样的登录态，覆盖进号池", "refresh", 0]);
   it.push(["note", "编辑备注", "只存在本机，用来区分账号", "pencil", 0]);
@@ -2579,6 +2583,7 @@ async function poolMenuAction(mi, uid, trigger){
   if (mi === "note"){ openNote(v, trigger); return; }
   if (mi === "delete"){ openDelete(v, trigger); return; }
   if (mi === "refresh"){ await refreshAccount(uid); return; }
+  if (mi === "refresh-ext"){ toast("ok", "这个号的登录态由 wb-switch 维护，网关不抢刷；wb-switch 刷新后会自动同步进来", 5200); return; }
   if (mi === "signin"){ await checkinAccount(uid); return; }
   if (mi === "recover"){ await recoverOne(uid, trigger); return; }
   if (mi === "enable" || mi === "disable" || mi === "revive"){ await acctOp(uid, mi); focusRow(uid); }
@@ -2627,6 +2632,12 @@ function openNote(v, trigger){
 function openRelogin(uid, trigger){
   var v = poolByUid(uid);
   if (!v) return;
+  // 上一个号的登录会话还挂着（例如点了「下一个」）：先取消，避免两个会话并存。
+  if (L.id){
+    try { api("/admin/login/cancel?id=" + encodeURIComponent(L.id), { method: "POST", body: {} }); } catch (e) { /* 取消失败不阻塞 */ }
+    L.id = "";
+  }
+  L.warn = ""; L.openError = ""; L.left = L.total;
   L.mode = "relogin"; L.uid = uid; L.realm = v.realm || "cn"; L.note = v.note || "";
   startLogin(2, trigger);
   announce("正在等待登录 " + v.nick);
@@ -3189,7 +3200,7 @@ function waitHtml(){
     (L.openError ? '。' + esc(L.openError) : '') + '</p>' +
     '<div class="acts"><button class="btn pri" type="button" id="btnOpen" data-login-act="open"' + dis + '>在浏览器里打开授权页' + svg("external") + '</button>' +
     '<button class="btn" type="button" id="btnCopyLink" data-login-act="copy"' + dis + '>复制授权链接</button></div>' +
-    '<p class="manual"><button class="linkbtn" type="button" id="btnManual"' + dis + '>已经登录完，这里没变化？手动检查一次</button></p>' +
+    '<p class="manual"><button class="linkbtn" type="button" id="btnManual" data-login-act="check"' + dis + '>已经登录完，这里没变化？手动检查一次</button></p>' +
     (L.warn ? '<p class="hintp manual">刚才有一次没连上授权服务（' + esc(L.warn) + '），还在等。</p>' : '') + '</div>';
 }
 
@@ -4538,13 +4549,14 @@ function viewRuntime(){
     html += card("定时任务", "正在读取 config.json 的 schedule 段…", '<div class="empty">读取中…</div>');
   } else {
     var tasks = sc.tasks || [];
+    function schedClock(t, h){ var m = t.minute || 0; return (h < 10 ? "0" : "") + h + ":" + (m < 10 ? "0" : "") + m; }
     var rows = tasks.map(function(t){
       var sw = '<button class="tiny" data-action="sched-toggle" data-key="' + esc(t.key) + '" data-next="' + (t.enabled ? "0" : "1") + '">' +
         (t.enabled ? '<span class="tag ok">已启用</span>' : '<span class="tag mut">已停用</span>') + '</button>';
       return '<tr class="' + (t.enabled ? "" : "dim") + '">' +
         '<td><b>' + esc(t.name) + '</b></td>' +
         '<td>' + sw + '</td>' +
-        '<td class="num">' + ((t.hours && t.hours.length) ? t.hours.map(function(h){ return (h < 10 ? "0" : "") + h + ":00"; }).join(" / ") : "—") + '</td>' +
+        '<td class="num">' + ((t.hours && t.hours.length) ? t.hours.map(function(h){ return schedClock(t, h); }).join(" / ") : "—") + '</td>' +
         '<td class="hint">' + esc(t.note || "") + (t.report_count ? ("（每号 " + t.report_count + " 条）") : "") + '</td></tr>';
     }).join("");
     var head2 = sc.readable
@@ -4552,7 +4564,7 @@ function viewRuntime(){
       : "读不到 config.json：" + esc(sc.read_error || "");
     html += card("定时任务（" + tasks.filter(function(t){ return t.enabled; }).length + "/" + tasks.length + " 启用）", head2,
       '<div class="tablewrap"><table><thead><tr><th style="width:150px">任务</th><th style="width:110px">开关</th>' +
-      '<th class="num" style="width:150px">触发整点</th><th>说明</th></tr></thead><tbody>' + rows + '</tbody></table></div>' +
+      '<th class="num" style="width:150px">触发时间</th><th>说明</th></tr></thead><tbody>' + rows + '</tbody></table></div>' +
       '<div class="hint" style="margin-top:9px">' + esc(sc.restart_note || "") + '<br>' + esc(sc.source_hint || "") +
       (sc.config_path ? ('<br>配置文件：<span class="mono">' + esc(sc.config_path) + '</span>') : "") + '</div>');
   }
@@ -5315,6 +5327,11 @@ function growthCard(){
       '<div class="empty">还没扫描。点右上角「扫描任务」拉取当前任务状态。</div>', extra);
   }
   var accts = g.accounts || [];
+  var unknownTasks = g.unknown_tasks || [];
+  var unknownTip = unknownTasks.length
+    ? '<span style="color:var(--warn-fg)" title="' + esc(unknownTasks.map(function(u){ return (u.task_code || "") + " " + (u.task_name || ""); }).join(" | ")) + '">' +
+      ' · <b>' + fmtInt(unknownTasks.length) + '</b> 个新任务码待适配</span>'
+    : "";
   var rows = accts.map(function(a){
     var tasks = a.tasks || [];
     var pending = Number(a.pending) || 0;
@@ -5409,6 +5426,7 @@ function growthCard(){
     '<span class="sep"></span><span>' + fmtInt(accts.length) + ' 个账号' +
     (g.can_help ? ' · ' + fmtInt(g.can_help) + ' 项可自动补进度' : ' · 暂无可自动项') +
     (g.manual ? ' · ' + fmtInt(g.manual) + ' 项需真实客户端' : "") +
+    unknownTip +
     (g.claimable ? ' · ' + fmtInt(g.claimable) + ' 项奖励可领取' : "") +'</span></div>';
   return card("成长任务", "",
     summary + (rows ? rows : '<div class="empty">没有需要处理的账号</div>'), extra);
@@ -5664,7 +5682,7 @@ async function reloadCands(probe, balance, silent, chat){
 function doPaste(){
   var box = $("#pasteBox");
   var text = box ? box.value.trim() : "";
-  if (!text){ toast("info", "先贴上账号 JSON"); return; }
+  if (!text){ toast("info", "先贴上账号 JSON 或 OpenCode key（一行一把）"); return; }
   var m = $("#impMethod"), d = $("#impDetail");
   doImport("paste", null, text, (m && m.value) || "file", (d && d.value.trim()) || "");
 }
@@ -6451,9 +6469,22 @@ async function actOn(t){
     var act = t.getAttribute("data-login-act");
     if (!L.url){ announce("授权链接还没生成好，稍等一下"); return; }
     if (act === "open"){
-      var w = window.open(L.url, "_blank", "noopener");
-      if (!w){ L.openError = "浏览器拦截了弹窗，请改用「复制授权链接」"; L.opened = false; drawDialog(); announce(L.openError); }
-      else { L.opened = true; L.openError = ""; drawDialog(); }
+      // 交给后端用系统默认浏览器（Edge/Chrome）打开：桌面端 WebView2 里 window.open
+      // 会开一个隔离的新窗口，登录会话与系统浏览器不共享，后端也拿不到完成态。
+      try {
+        await api("/admin/login/open?id=" + encodeURIComponent(L.id), { method: "POST", body: {} });
+        L.opened = true; L.openError = ""; drawDialog();
+        announce("已在系统浏览器打开授权页，完成登录后这里会自动继续");
+      } catch (e){
+        L.openError = "系统浏览器没打开：" + ((e && e.message) || e || "未知错误") + "，请改用「复制授权链接」";
+        L.opened = false; drawDialog(); announce(L.openError);
+      }
+      return;
+    }
+    if (act === "check"){
+      announce("正在手动检查登录结果…");
+      L.warn = "";
+      pollLogin();
       return;
     }
     if (act === "copy"){
@@ -6531,6 +6562,15 @@ async function actOn(t){
     if (act === "pool-credits"){ var cu = t.getAttribute("data-uid"); return openCredits(cu, t); }
     if (act === "pool-recover"){ var ru = t.getAttribute("data-uid"); return recoverOne(ru, t); }
     if (act === "pool-relogin"){ var lu = t.getAttribute("data-uid"); return openRelogin(lu, t); }
+    // 登录弹窗里的「下一个：xxx」和体检里的「去登录」：都直接打开该号的重新登录流程。
+    if (t.hasAttribute("data-relogin-next")){
+      var nu = t.getAttribute("data-relogin-next");
+      if (nu) return openRelogin(nu, t);
+    }
+    if (t.hasAttribute("data-relogin-dlg")){
+      var du = t.getAttribute("data-relogin-dlg");
+      if (du) return openRelogin(du, t);
+    }
     // —— 账号池明细（本地版本移植）：一个按钮里给出余额明细 / 备注 / 重新登录 / 删除 / 查重复 ——
     if (act === "pool-more") return toggleMenu(t);
     if (act === "save-out") return saveOutput();
@@ -6680,7 +6720,7 @@ document.addEventListener("click", function(ev){
     var mm = document.getElementById("menu");
     if (mm && !mm.hidden && ev.target && ev.target.closest && !ev.target.closest("#menu") && !ev.target.closest("[data-menu]")) closeMenu(false);
     var e = ev.target;
-    var t = (e && e.closest) ? e.closest("[data-goto],[data-srctab],[data-filter],[data-pclient],[data-prealm],[data-action],[data-copy],[data-range],[data-mi],[data-menu],[data-add],[data-close],[data-uid],[data-login-act],[data-credits],[data-recover],[data-relogin]") : null;
+    var t = (e && e.closest) ? e.closest("[data-goto],[data-srctab],[data-filter],[data-pclient],[data-prealm],[data-action],[data-copy],[data-range],[data-mi],[data-menu],[data-add],[data-close],[data-uid],[data-login-act],[data-credits],[data-recover],[data-relogin],[data-relogin-next],[data-relogin-dlg]") : null;
     if (t) actOn(t);
   });
   $("#view").addEventListener("input", function(ev){

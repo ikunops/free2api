@@ -339,9 +339,9 @@ func growthDesktopFingerprint(a *auth.Auth) map[string]any {
 		"userId": a.UID, "username": a.Nickname, "userNickname": a.Nickname,
 		"product": "SaaS", "releaseDate": 1789036585355,
 		"commit":  "5f9692923c93033111c51ad7b003eb80204a9b75",
-		"ideName": "WorkBuddy", "ideType": "WorkBuddy", "ideVersion": "5.5.6",
+		"ideName": "WorkBuddy", "ideType": "WorkBuddy", "ideVersion": "5.12.3",
 		"machineId": growthStableHex(a, "machine"), "sessionId": growthStableHex(a, "session"),
-		"extName": "workbuddy-desktop", "extVersion": "5.5.6",
+		"extName": "workbuddy-desktop", "extVersion": "5.12.3",
 		"os": "win32", "arch": "x64", "osVersion": "10.0.26220",
 		"cpuCores": 20, "memorySize": 24, "timestamp": now, "presentAt": now,
 	}

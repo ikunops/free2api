@@ -29,7 +29,12 @@
     "cat_hours": [
       1
     ],
+    "global_checkin_hours": [
+      0
+    ],
+    "global_checkin_minute": 30,
     "checkin_enabled": true,
+    "global_checkin_enabled": true,
     "travel_enabled": true,
     "activity_enabled": true,
     "keepalive_enabled": true,

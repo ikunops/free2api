@@ -67,10 +67,16 @@ type Config struct {
 	AuthDir string
 	// WBLedgerPath WorkBuddy Switch 账本路径覆盖；空 = ~/.wb-switch/accounts.json。
 	WBLedgerPath string
+	// WBLedgerStaleAfter 账本超过多久没更新就视为 wb-switch 已不在用、网关接管刷新。
+	// 0 = 不启用该判定（账本存在就永远 external）；生产默认 168h（gateway config 注入）。
+	WBLedgerStaleAfter time.Duration
 	// ZCodeDir zcode-switch 账号目录覆盖；空 = ~/.zcode-switch/accounts。
 	ZCodeDir string
 	// OpenCodeAuthPath OpenCode CLI/TUI auth.json 覆盖；空 = ~/.local/share/opencode/auth.json。
 	OpenCodeAuthPath string
+	// OpenCodeKeysPath OpenCode Zen 多 key 文件覆盖（一行一把 key，支持 # 注释）；
+	// 空 = <auth_dir 同级>/data/opencode-keys.txt（如 demo/data/opencode-keys.txt）。
+	OpenCodeKeysPath string
 	// WbDeskAuthDir WorkBuddy 桌面端登录态目录覆盖；空 = 按平台取缺省
 	// （Windows 用 %LOCALAPPDATA%\CodeBuddyExtension\Data\Public\auth）。
 	WbDeskAuthDir string
@@ -127,6 +133,10 @@ type Config struct {
 	// QoderCreditRun Qoder「每天领 100 Credits」手动触发（由 gateway 注入 scheduler）。
 	// nil = 不提供该管理入口。
 	QoderCreditRun func(context.Context) (any, error)
+
+	// CheckinOne 单账号手动签到（管理页「立即签到」，POST /admin/accounts/{uid}/checkin）。
+	// 由 gateway 注入 scheduler.CheckinOne；nil = 不注册该路由（嵌入式/测试形态）。
+	CheckinOne func(context.Context, string) (any, error)
 
 	// Shutdown 触发进程优雅停机（由 cmd/server 注入 ctx 的 cancel）。
 	//
@@ -215,14 +225,16 @@ func NewHandler(cfg Config) *Handler {
 		h.modelDead = newModelDeadList(filepath.Join(filepath.Dir(authDir), "data", "modeldead.json"))
 	}
 	// 刷新所有权：读 wb-switch 账本判定哪些号由外部管理器负责刷新。
-	// 账本路径走配置覆盖（cfg.WBLedgerPath）或默认 ~/.wb-switch/accounts.json。
+	// 账本路径走配置覆盖（cfg.WBLedgerPath）或默认 ~/.wb-switch/accounts.json；
+	// 账本不存在/读不了/长期未更新时的处理见 owner.go 顶部注释。
 	ledgerPath := cfg.WBLedgerPath
-	h.owner = newOwnerResolver(func() ([]autosyncAccount, error) {
-		if ledgerPath == "" {
-			ledgerPath = source.DefaultWBSwitchPath()
-		}
+	if ledgerPath == "" {
+		ledgerPath = source.DefaultWBSwitchPath()
+	}
+	h.owner = newOwnerResolver(func() ([]autosyncAccount, time.Time, error) {
 		return readWBSwitchLedger(ledgerPath)
 	})
+	h.owner.staleAfter = cfg.WBLedgerStaleAfter
 	h.mux.HandleFunc("POST /v1/chat/completions", h.withAuth(h.chatCompletions))
 	// Responses 出口：Codex 等只认 wire_api="responses" 的客户端直连本进程，
 	// 不再需要外挂一个协议翻译进程（见 sink.go / internal/responses）。
@@ -246,11 +258,18 @@ func NewHandler(cfg Config) *Handler {
 		h.mux.HandleFunc("POST /admin/accounts/{uid}/revive", h.withAuth(h.adminAccountRevive))
 		// 手动刷新凭证：不必等到临近过期，强制向上游换一次 access_token。
 		h.mux.HandleFunc("POST /admin/accounts/{uid}/refresh", h.withAuth(h.adminAccountRefresh))
+		// 体检：实测每个账号的凭证是否被上游接受（401/403 → credential_invalid）。
+		// 与 refresh 的区别：refresh 是「换新令牌」，probe 是「只验不改」。
+		h.mux.HandleFunc("POST /admin/probe", h.withAuth(h.adminProbe))
+		// 凭证导出/导入（设备迁移）：导出包自包含，导入即可用。
+		h.mux.HandleFunc("GET /admin/export", h.withLocalOrAuth(h.adminExport))
+		h.mux.HandleFunc("POST /admin/import", h.withLocalOrAuth(h.adminImport))
 		// 浏览器登录（添加账号 / 重新登录）：start 建会话拿授权 URL，poll 轮询直到完成。
 		// 恢复本机登录态：GET 列出可找回的号，POST 用本机那份覆盖池里的失效凭证。
 		h.mux.HandleFunc("GET /admin/recover", h.withLocalOrAuth(h.adminRecover))
 		h.mux.HandleFunc("POST /admin/recover", h.withLocalOrAuth(h.adminRecoverImport))
 		h.mux.HandleFunc("POST /admin/login/start", h.withLocalOrAuth(h.adminLoginStart))
+		h.mux.HandleFunc("POST /admin/login/open", h.withLocalOrAuth(h.adminLoginOpen))
 		h.mux.HandleFunc("GET /admin/login/poll", h.withLocalOrAuth(h.adminLoginPoll))
 		h.mux.HandleFunc("POST /admin/login/cancel", h.withLocalOrAuth(h.adminLoginCancel))
 		// 运行态复位（清冷却 + 清失败计数）：全池 / 点名 / 按生产者。不清 disabled 位。
@@ -301,6 +320,10 @@ func NewHandler(cfg Config) *Handler {
 		}
 		if h.cfg.QoderCreditRun != nil {
 			h.mux.HandleFunc("POST /admin/qoder/credit/run", h.withLocalOrAuth(h.adminQoderCreditRun))
+		}
+		// 单账号手动签到（账号菜单「立即签到」）：与全量签到同口径门控，可单独触发。
+		if h.cfg.CheckinOne != nil {
+			h.mux.HandleFunc("POST /admin/accounts/{uid}/checkin", h.withLocalOrAuth(h.adminAccountCheckin))
 		}
 		// 改网关密钥（生成/设置/清空）：落盘 config.json，重启生效。
 		// 必须 withLocalOrAuth 而不是 withAuth —— 一把还没生效的密钥无法鉴权自己。
@@ -440,7 +463,7 @@ func (h *Handler) accountsWithOwner() []map[string]any {
 			continue
 		}
 		owner := "free"
-		if h.owner != nil && h.owner.ownerOf(st.UID) == ownerExternal {
+		if h.refreshOwnerOf(st.UID) == ownerExternal {
 			owner = "external"
 		}
 		m["refresh_owner"] = owner
@@ -466,9 +489,9 @@ func (h *Handler) status(w http.ResponseWriter, r *http.Request) {
 	// realm_totals 按域分组的计数汇总（双 realm 并存时运维一眼看到各域可用性）：
 	// 只新增字段，既有 total/healthy/cooling/disabled/in_flight_full 汇总键不变（零回归）。
 	writeJSON(w, http.StatusOK, map[string]any{
-// accounts：在 pool.Status 之上补 owner（刷新所有权，见 owner.go）。
+		// accounts：在 pool.Status 之上补 owner（刷新所有权，见 owner.go）。
 		// 不改 pool.Status 结构——那是持久化结构，加字段会污染 state.json。
-		"accounts":        h.accountsWithOwner(),
+		"accounts": h.accountsWithOwner(),
 
 		"producer_totals": h.producerTotalsView(),
 		"total":           total,
@@ -2335,7 +2358,7 @@ func (h *Handler) chatEndpoint(w http.ResponseWriter, r *http.Request, proto cha
 		// token 临近过期 → 先 refresh（失败冷却换号）
 		// refresh_disabled 或该号归外部管理器（owner=external）时不刷新，直接用现有令牌。
 		// owner 判定见 owner.go：账本里有这个号 → 由 wb-switch 刷新，网关抢着刷会互踢。
-		if !h.cfg.Upstream.RefreshDisabled && h.owner.ownerOf(acct.UID) == ownerFree &&
+		if !h.cfg.Upstream.RefreshDisabled && h.refreshOwnerOf(acct.UID) == ownerFree &&
 			acct.NeedsRefresh(h.cfg.RefreshSkew) {
 			if err := h.cfg.Upstream.RefreshToken(acct); err != nil {
 				lastErr = err
@@ -2897,6 +2920,14 @@ func (h *Handler) applyErrorPolicy(uid string, kind upstream.ErrKind, body, mode
 		// 账号临时出池（NoteFailures 达阈降权），单次/偶发不罚（不误伤）。ErrNone
 		// 到这里属防御路径（status>=400 但分类成功），语义不明不喂。
 		if kind == upstream.ErrClient {
+			// 裸 401（HTML / 无业务码的 "bad token"）：上游明确不认这把凭证，
+			// 和体检 401 同口径标 credential_invalid——否则账号会一直显示「可用」
+			// 并在每次选号时继续被选中、继续吃 401。只对 workbuddy 系生效。
+			if uerr != nil && uerr.Status == http.StatusUnauthorized {
+				if a := h.cfg.Pool.AuthByUID(uid); a != nil && (a.Producer() == "" || a.Producer() == "workbuddy") {
+					h.cfg.Pool.SetCredentialInvalid(uid, true, "上游 401：登录态已失效（Authorization Required）")
+				}
+			}
 			h.cfg.Pool.NoteFailures(uid)
 		}
 	}

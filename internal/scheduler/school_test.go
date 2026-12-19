@@ -71,11 +71,12 @@ func TestNextWakeSchoolSlot(t *testing.T) {
 // TestNextWakeCatSlot 夜猫子任务在 cat_hours（默认 1 点）处有独立时点。
 func TestNextWakeCatSlot(t *testing.T) {
 	s := New(Config{
-		CheckinHours:      []int{9},
-		TravelDisabled:    true,
-		ActivityDisabled:  true,
-		KeepaliveDisabled: true,
-		CatHours:          []int{1},
+		CheckinHours:          []int{9},
+		TravelDisabled:        true,
+		ActivityDisabled:      true,
+		KeepaliveDisabled:     true,
+		GlobalCheckinDisabled: true,
+		CatHours:              []int{1},
 	})
 	at, kinds := s.nextWake(time.Date(2026, 9, 14, 23, 0, 0, 0, time.Local))
 	if want := time.Date(2026, 9, 15, 1, 0, 0, 0, time.Local); !at.Equal(want) {

@@ -140,6 +140,8 @@ try {
     check('刷新凭证端点可用', true, 'HTTP 200（真的换了 token）');
   } else if (refRes && refRes.err === 'no_refresh_token') {
     check('刷新凭证端点可用', true, 'HTTP ' + refRes.status + ' 但端口存在（该号是长期密钥，正常拒绝）');
+  } else if (refRes && refRes.err === 'refresh_blocked') {
+    check('刷新凭证端点可用', true, 'HTTP ' + refRes.status + ' 但端口存在（该号登录态归 wb-switch，网关按设计拒绝抢刷）');
   } else {
     check('刷新凭证端点可用', false, 'HTTP ' + (refRes && refRes.status) + ' ' + ((refRes && (refRes.err || refRes.msg || refRes.error)) || '') + ' ← 检查后端有没有注册该路由');
   }

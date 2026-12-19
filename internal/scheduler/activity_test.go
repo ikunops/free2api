@@ -583,16 +583,17 @@ func TestCheckinDisabledTravelStillRuns(t *testing.T) {
 // TestAllFourDisabledNoSpin 六类任务全禁用：Run 不空转。
 func TestAllFourDisabledNoSpin(t *testing.T) {
 	s := New(Config{
-		CheckinDisabled:   true,
-		TravelDisabled:    true,
-		ActivityDisabled:  true,
-		KeepaliveDisabled: true,
-		SchoolDisabled:    true,
-		CatDisabled:       true,
-		CheckinHours:      []int{9, 21},
-		TravelHours:       []int{9},
-		ActivityHours:     []int{10},
-		KeepaliveHours:    []int{22},
+		CheckinDisabled:       true,
+		TravelDisabled:        true,
+		ActivityDisabled:      true,
+		KeepaliveDisabled:     true,
+		SchoolDisabled:        true,
+		CatDisabled:           true,
+		GlobalCheckinDisabled: true,
+		CheckinHours:          []int{9, 21},
+		TravelHours:           []int{9},
+		ActivityHours:         []int{10},
+		KeepaliveHours:        []int{22},
 	})
 	at, kinds := s.nextWake(time.Now())
 	if !at.IsZero() || len(kinds) != 0 {

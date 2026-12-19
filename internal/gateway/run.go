@@ -229,33 +229,46 @@ func Start(opts Options) (*Instance, error) {
 	up.GlobalEnabled = cfg.Global.Enabled
 
 	sch := scheduler.New(scheduler.Config{
-		Pool:                 p,
-		Upstream:             up,
-		CheckinHours:         cfg.Schedule.CheckinHours,
-		TravelHours:          cfg.Schedule.TravelHours,
-		ActivityHours:        cfg.Schedule.ActivityHours,
-		KeepaliveHours:       cfg.Schedule.KeepaliveHours,
-		SchoolHours:          cfg.Schedule.SchoolHours,
-		CatHours:             cfg.Schedule.CatHours,
-		GrowthHours:          cfg.Schedule.GrowthHours,
-		QoderCreditHours:     cfg.Schedule.QoderCreditHours,
-		ActivityReportCount:  cfg.Schedule.ActivityReportCount,
-		ExpiringSoonWindow:   cfg.ExpiringSoonDur,   // 临近档（14d）优先消耗（issue:积分过期）
-		ExpiringUrgentWindow: cfg.ExpiringUrgentDur, // 紧急档（7d）优先于临近档
-		CheckinDisabled:      !cfg.Schedule.CheckinEnabled,
-		TravelDisabled:       !cfg.Schedule.TravelEnabled,
-		ActivityDisabled:     !cfg.Schedule.ActivityEnabled,
-		KeepaliveDisabled:    !cfg.Schedule.KeepaliveEnabled,
-		SchoolDisabled:       !cfg.Schedule.SchoolEnabled,
-		CatDisabled:          !cfg.Schedule.CatEnabled,
-		GrowthEnabled:        cfg.Schedule.GrowthEnabled,
-		QoderCreditEnabled:   cfg.Schedule.QoderCreditEnabled,
+		Pool:                  p,
+		Upstream:              up,
+		CheckinHours:          cfg.Schedule.CheckinHours,
+		TravelHours:           cfg.Schedule.TravelHours,
+		ActivityHours:         cfg.Schedule.ActivityHours,
+		KeepaliveHours:        cfg.Schedule.KeepaliveHours,
+		SchoolHours:           cfg.Schedule.SchoolHours,
+		CatHours:              cfg.Schedule.CatHours,
+		GrowthHours:           cfg.Schedule.GrowthHours,
+		QoderCreditHours:      cfg.Schedule.QoderCreditHours,
+		GlobalCheckinHours:    cfg.Schedule.GlobalCheckinHours,
+		GlobalCheckinMinute:   cfg.Schedule.GlobalCheckinMinute,
+		ActivityReportCount:   cfg.Schedule.ActivityReportCount,
+		ExpiringSoonWindow:    cfg.ExpiringSoonDur,   // 临近档（14d）优先消耗（issue:积分过期）
+		ExpiringUrgentWindow:  cfg.ExpiringUrgentDur, // 紧急档（7d）优先于临近档
+		CheckinDisabled:       !cfg.Schedule.CheckinEnabled,
+		TravelDisabled:        !cfg.Schedule.TravelEnabled,
+		ActivityDisabled:      !cfg.Schedule.ActivityEnabled,
+		KeepaliveDisabled:     !cfg.Schedule.KeepaliveEnabled,
+		SchoolDisabled:        !cfg.Schedule.SchoolEnabled,
+		CatDisabled:           !cfg.Schedule.CatEnabled,
+		GrowthEnabled:         cfg.Schedule.GrowthEnabled,
+		QoderCreditEnabled:    cfg.Schedule.QoderCreditEnabled,
+		GlobalCheckinDisabled: !cfg.Schedule.GlobalCheckinEnabled,
 	})
 	switch {
 	case !cfg.Schedule.CheckinEnabled:
 		log.Printf("签到已禁用（schedule.checkin_enabled=false）")
 	default:
-		log.Printf("签到已启用：%v 点（签到 + 余额查询解冻）", cfg.Schedule.CheckinHours)
+		log.Printf("签到已启用：%v 点（CN 账号签到 + 余额查询解冻）", cfg.Schedule.CheckinHours)
+	}
+	switch {
+	case !cfg.Schedule.GlobalCheckinEnabled:
+		log.Printf("global 签到已禁用（schedule.global_checkin_enabled=false）")
+	default:
+		times := make([]string, 0, len(cfg.Schedule.GlobalCheckinHours))
+		for _, h := range cfg.Schedule.GlobalCheckinHours {
+			times = append(times, fmt.Sprintf("%02d:%02d", h, cfg.Schedule.GlobalCheckinMinute))
+		}
+		log.Printf("global 签到已启用：%s（WBA / realm=global，启动时异步补签）", strings.Join(times, " / "))
 	}
 	switch {
 	case !cfg.Schedule.TravelEnabled:
@@ -320,12 +333,14 @@ func Start(opts Options) (*Instance, error) {
 		// 运维管理端点开关（config admin.enabled，默认 false）。
 		AdminEnabled: cfg.Admin.Enabled,
 		// 「获取源」：导入目标目录 + 各源路径（账本留空走 ~/.wb-switch 默认）。
-		AuthDir:          cfg.AuthDir,
-		WBLedgerPath:     cfg.Source.WBLedgerPath,
-		ZCodeDir:         cfg.Source.ZCodeDir,
-		ZCodeAppDir:      cfg.Source.ZCodeAppDir,
-		OpenCodeAuthPath: cfg.Source.OpenCodeAuthPath,
-		WbDeskAuthDir:    cfg.Source.WbDeskAuthDir,
+		AuthDir:            cfg.AuthDir,
+		WBLedgerPath:       cfg.Source.WBLedgerPath,
+		WBLedgerStaleAfter: cfg.WBLedgerStaleAfterDur,
+		ZCodeDir:           cfg.Source.ZCodeDir,
+		ZCodeAppDir:        cfg.Source.ZCodeAppDir,
+		OpenCodeAuthPath:   cfg.Source.OpenCodeAuthPath,
+		OpenCodeKeysPath:   cfg.Source.OpenCodeKeysPath,
+		WbDeskAuthDir:      cfg.Source.WbDeskAuthDir,
 		// Codex 一键接入：config.toml 路径覆盖（空 = $CODEX_HOME / ~/.codex）。
 		CodexConfigPath: cfg.CodexConfigPath,
 		// ZCode 一键接入：provider_config.json 路径覆盖（空 = $ZCODE_HOME / ~/.zcode）。
@@ -352,6 +367,10 @@ func Start(opts Options) (*Instance, error) {
 		},
 		QoderCreditRun: func(ctx context.Context) (any, error) {
 			return sch.RunQoderCreditReport(ctx)
+		},
+		// 单账号手动签到（管理页「立即签到」）：走 scheduler.CheckinOne，与全量签到同门控。
+		CheckinOne: func(ctx context.Context, uid string) (any, error) {
+			return sch.CheckinOne(uid)
 		},
 		// 优雅停机入口（POST /admin/shutdown）：桌面控制台停「别的进程起的」网关时
 		// 走这里，落盘/Flush/关监听全走与信号同一条路径。cancel 是幂等的。
@@ -422,6 +441,18 @@ func Start(opts Options) (*Instance, error) {
 	cleanups.add(runner.Close)
 
 	go sch.Run(ctx)
+	// WBA / realm=global 独立签到：默认每天 00:30；进程启动后异步补签一次，不阻塞 HTTP 启动。
+	// 上游「今天已签到」由 IsAlreadyCheckin 幂等消化，重复启动不会重复领取。
+	if cfg.Schedule.GlobalCheckinEnabled {
+		go func() {
+			defer func() {
+				if r := recover(); r != nil {
+					log.Printf("WARN: startup global checkin panic: %v", r)
+				}
+			}()
+			sch.RunGlobalCheckinNow()
+		}()
+	}
 	// Qoder 余额不来自 WorkBuddy 签到：启动后台补拉一次，否则池里 credits 恒 0，
 	// 选号权重与「快过期优先」对 Qoder 不生效。失败只记日志，不阻塞启动。
 	go func() {

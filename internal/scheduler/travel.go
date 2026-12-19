@@ -79,6 +79,9 @@ func (s *Scheduler) runTravel(ctx context.Context) {
 		if a == nil || a.RefreshTokenValue() == "" {
 			continue
 		}
+		if !isWorkBuddyAccount(a) {
+			continue // 猫猫旅行是 WorkBuddy 体系福利：非 WorkBuddy 号不发起 buddy-info 等调用
+		}
 		if a.IsGlobal() {
 			continue // D4 门控：global 无猫猫旅行体系，不发起任何上游调用
 		}

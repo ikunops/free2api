@@ -172,17 +172,28 @@ func (e growthChatExecutor) Run(ctx context.Context, c *upstream.Client, a *auth
 // growthEventExecutor 覆盖纯接口/桌面事件型任务。每次循环上报一组事件，组内事件
 // 共享会话与请求 id，组间独立。这样同一个执行器可以覆盖 1 次、5 次等不同目标。
 type growthEventExecutor struct {
-	code    string
-	mini    bool
-	mode    growthReportMode
-	target  int
-	prepare func(ctx context.Context, c *upstream.Client, a *auth.Auth, task upstream.GrowthTask) (upstream.GrowthTask, error)
-	build   func(a *auth.Auth, task upstream.GrowthTask, i int) []map[string]any
+	code        string
+	mini        bool
+	mode        growthReportMode
+	target      int
+	prepare     func(ctx context.Context, c *upstream.Client, a *auth.Auth, task upstream.GrowthTask) (upstream.GrowthTask, error)
+	build       func(a *auth.Auth, task upstream.GrowthTask, i int) []map[string]any
+	aliases     []string // 同义 task_code；匹配前会忽略大小写、下划线、连字符差异
+	textAliases []string // task_code 再次改名时的展示名/描述兜底（必须足够具体）
 }
 
-func (e growthEventExecutor) Code() string   { return e.code }
-func (e growthEventExecutor) isMini() bool   { return e.mini }
-func (e growthEventExecutor) maxTarget() int { return e.target }
+func (e growthEventExecutor) Code() string          { return e.code }
+func (e growthEventExecutor) isMini() bool          { return e.mini }
+func (e growthEventExecutor) maxTarget() int        { return e.target }
+func (e growthEventExecutor) taskAliases() []string { return e.aliases }
+func (e growthEventExecutor) matchesTask(t upstream.GrowthTask) bool {
+	for _, alias := range e.textAliases {
+		if growthTaskTextMatches(t.TaskName, alias) || growthTaskTextMatches(t.TaskDesc, alias) {
+			return true
+		}
+	}
+	return false
+}
 
 func (e growthEventExecutor) Run(ctx context.Context, c *upstream.Client, a *auth.Auth, task upstream.GrowthTask) error {
 	need := e.target
@@ -329,17 +340,59 @@ type growthTaskMatcher interface {
 	matchesTask(upstream.GrowthTask) bool
 }
 
-// growthExecutorForTask 先按 task_code 精确匹配，再按具体展示名/描述匹配。
-// 注册表是 map，遍历前排序，避免多个别名同时命中时结果随机。
+// growthTaskAliaser 声明同义 task_code。匹配时会按归一化后的字母数字比较，
+// 因此 Buddy_App / buddy-app / BUDDY_APP 这类大小写、分隔符变化不需要逐个登记。
+type growthTaskAliaser interface {
+	taskAliases() []string
+}
+
+// growthNormalizeTaskCode 归一化 task_code：只保留小写字母和数字，忽略分隔符与大小写。
+func growthNormalizeTaskCode(s string) string {
+	var b strings.Builder
+	for _, r := range strings.ToLower(strings.TrimSpace(s)) {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
+func growthExecutorCodeMatches(ex GrowthTaskExecutor, normalizedCode string) bool {
+	if normalizedCode == "" {
+		return false
+	}
+	if growthNormalizeTaskCode(ex.Code()) == normalizedCode {
+		return true
+	}
+	if aliaser, ok := ex.(growthTaskAliaser); ok {
+		for _, alias := range aliaser.taskAliases() {
+			if growthNormalizeTaskCode(alias) == normalizedCode {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// growthExecutorForTask 先按 task_code 精确匹配，再按归一化 task_code/同义 code 匹配，
+// 最后按具体展示名/描述兜底。注册表是 map，遍历前排序，避免多个别名同时命中时结果随机。
 func growthExecutorForTask(t upstream.GrowthTask) GrowthTaskExecutor {
-	if ex := growthTaskExecutors[strings.TrimSpace(t.TaskCode)]; ex != nil {
+	rawCode := strings.TrimSpace(t.TaskCode)
+	if ex := growthTaskExecutors[rawCode]; ex != nil {
 		return ex
 	}
+	normalizedCode := growthNormalizeTaskCode(rawCode)
 	keys := make([]string, 0, len(growthTaskExecutors))
 	for code := range growthTaskExecutors {
 		keys = append(keys, code)
 	}
 	sort.Strings(keys)
+	for _, code := range keys {
+		ex := growthTaskExecutors[code]
+		if growthExecutorCodeMatches(ex, normalizedCode) {
+			return ex
+		}
+	}
 	for _, code := range keys {
 		ex := growthTaskExecutors[code]
 		if matcher, ok := ex.(growthTaskMatcher); ok && matcher.matchesTask(t) {
@@ -401,8 +454,14 @@ var growthTaskExecutors = map[string]GrowthTaskExecutor{
 	"template_5":      growthEventExecutor{code: "template_5", target: 5, build: growthTemplateEvents},
 	"skill_1":         growthEventExecutor{code: "skill_1", target: 1, build: growthSkillEvents},
 	"Library_read":    growthEventExecutor{code: "Library_read", target: 1, mode: growthReportWeb, build: growthLibraryEvents},
-	"Buddy_App":       growthEventExecutor{code: "Buddy_App", target: 1, mode: growthReportDesktop, build: growthBuddyAppEvents},
-	"RichMeow_Chat":   growthEventExecutor{code: "RichMeow_Chat", target: 1, mode: growthReportDesktop, build: growthRichMeowEvents},
+	"Buddy_App": growthEventExecutor{
+		code: "Buddy_App", target: 1, mode: growthReportDesktop, build: growthBuddyAppEvents,
+		aliases: []string{"Buddy_APP_Click"},
+		textAliases: []string{
+			"体验workbuddy发现应用", "点击左上角发现应用", "进入任意一个buddy应用",
+		},
+	},
+	"RichMeow_Chat": growthEventExecutor{code: "RichMeow_Chat", target: 1, mode: growthReportDesktop, build: growthRichMeowEvents},
 
 	"Expert_lighthouse": growthExpertChatExecutor{code: "Expert_lighthouse", target: 1, aliases: []string{"腾讯轻量云专家", "lighthouse-ops"}},
 	"expert_use_maidehao": growthExpertChatExecutor{code: "expert_use_maidehao", target: 1, aliases: []string{
@@ -429,6 +488,18 @@ func RegisterGrowthTaskExecutor(e GrowthTaskExecutor) {
 		return
 	}
 	growthTaskExecutors[e.Code()] = e
+}
+
+// growthKnownManualTaskCodes 是明确需要真人操作、不应报警的任务码（归一化后）。
+// 其它没有匹配执行器的待完成任务会进入 unknown_tasks 并打一次 WARN，避免上游
+// 新增/改名后静默变成“需你完成”却没人发现。
+var growthKnownManualTaskCodes = map[string]struct{}{
+	growthNormalizeTaskCode("wb_finder_follow"): {},
+}
+
+func growthIsKnownManualTaskCode(code string) bool {
+	_, ok := growthKnownManualTaskCodes[growthNormalizeTaskCode(code)]
+	return ok
 }
 
 func growthIDs(prefix string, i int) (string, string) {
@@ -650,7 +721,7 @@ func growthBuddyAppEvents(a *auth.Auth, _ upstream.GrowthTask, _ int) []map[stri
 	return []map[string]any{
 		mk("buddyapp_discover_click", nil),
 		mk("buddyapp_show", map[string]any{"elementId": buddyID, "elementName": buddyName, "position": 2}),
-		mk("buddyapp_enter_click", map[string]any{"elementId": buddyID, "elementName": buddyName, "position": 2, "isFirstPage": "1"}),
+		mk("buddyapp_enter_click", map[string]any{"elementId": buddyID, "elementName": buddyName, "position": 2, "isFirstPage": true}),
 		mk("buddyapp_auth_confirm_click", map[string]any{"elementId": buddyID, "elementName": buddyName}),
 		mk("buddyapp_bindaccount_skip_click", map[string]any{"elementId": buddyID, "elementName": buddyName}),
 	}

@@ -652,3 +652,87 @@ func TestGrowthTaskSummaryRespectsExecutorPlatform(t *testing.T) {
 		t.Fatalf("desktop Sequential_Tasks_3 action=%q want manual: %+v", got, byUID["desktop"].Tasks)
 	}
 }
+
+func TestGrowthBuddyAppClickUsesDesktopExecutor(t *testing.T) {
+	oldClaim, oldAccept, oldGap, oldExec, oldRetry := growthClaimDelay, growthAcceptDelay, growthEventGap, growthExecutorGap, growthClaimRetryDelay
+	growthClaimDelay, growthAcceptDelay, growthEventGap, growthExecutorGap, growthClaimRetryDelay = 0, 0, 0, 0, 0
+	t.Cleanup(func() {
+		growthClaimDelay, growthAcceptDelay, growthEventGap, growthExecutorGap, growthClaimRetryDelay = oldClaim, oldAccept, oldGap, oldExec, oldRetry
+	})
+
+	stub := &growthStub{defaultTasks: []upstream.GrowthTask{{
+		TaskCode: "Buddy_APP_Click", TaskName: "体验 WorkBuddy「发现应用」",
+		AcceptStatus: "not_accepted", Progress: upstream.GrowthProgress{Current: 0, Target: 1},
+	}}}
+	stub.onReport = func(platform string, reports int) {
+		if platform == "default" && reports >= 1 {
+			stub.defaultTasks[0].AcceptStatus = "completed"
+			stub.defaultTasks[0].Progress.Current = 1
+		}
+	}
+	s := growthTestScheduler(t, stub, &auth.Auth{UID: "u1", AccessToken: "at", Nickname: "CN"})
+	res := s.ScanGrowthTasks(context.Background())
+	if len(res.Accounts) == 0 || res.Accounts[0].LocalCapable != 1 || res.Accounts[0].LocalPending != 1 {
+		t.Fatalf("Buddy_APP_Click should be local-capable: %+v", res.Accounts)
+	}
+
+	rep, err := s.RunGrowthAccountReport(context.Background(), "u1", "Buddy_APP_Click")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.Reported != 1 || rep.Claimed != 1 || rep.Failed != 0 {
+		t.Fatalf("report=%+v", rep)
+	}
+	if stub.reports["default"] != 1 || stub.claims["default:Buddy_APP_Click"] != 1 {
+		t.Fatalf("reports=%v claims=%v", stub.reports, stub.claims)
+	}
+}
+
+func TestGrowthBuddyAppEnterClickUsesBoolIsFirstPage(t *testing.T) {
+	events := growthBuddyAppEvents(&auth.Auth{UID: "u1"}, upstream.GrowthTask{}, 0)
+	if len(events) != 5 {
+		t.Fatalf("events=%d want 5", len(events))
+	}
+	v, ok := events[2]["isFirstPage"].(bool)
+	if !ok || !v {
+		t.Fatalf("enter_click isFirstPage=%#v want bool true", events[2]["isFirstPage"])
+	}
+}
+
+func TestGrowthExecutorMatchesRenamedCodeByNormalizationAliasesAndText(t *testing.T) {
+	cases := []upstream.GrowthTask{
+		{TaskCode: "buddy_app"},
+		{TaskCode: "BUDDY-APP"},
+		{TaskCode: "buddy-app_click"},
+		{TaskCode: "Buddy_APP_CLICK"},
+		{TaskCode: "Future_Buddy_Code_2099", TaskName: "体验 WorkBuddy「发现应用」"},
+		{TaskCode: "Another_Future_Code", TaskDesc: "升级到电脑端后，点击左上角「发现应用」进入任意一个 Buddy 应用。"},
+	}
+	for _, task := range cases {
+		ex := growthExecutorForTask(task)
+		if ex == nil || ex.Code() != "Buddy_App" {
+			t.Fatalf("task code=%q name=%q matched %#v, want Buddy_App", task.TaskCode, task.TaskName, ex)
+		}
+	}
+	if ex := growthExecutorForTask(upstream.GrowthTask{TaskCode: "Unrelated_Future_Task", TaskName: "随便看点东西"}); ex != nil {
+		t.Fatalf("unrelated task matched %s", ex.Code())
+	}
+}
+
+func TestGrowthTaskSummaryReportsUnknownTasksButHidesKnownManual(t *testing.T) {
+	res := GrowthScanResult{Accounts: []GrowthTaskStatus{{
+		UID: "u1", Nickname: "账号", Realm: "cn", Platform: "default", OK: true,
+		Tasks: []upstream.GrowthTask{
+			{TaskCode: "wb_finder_follow", TaskName: "关注公众号", AcceptStatus: "not_accepted"},
+			{TaskCode: "Future_Auto_Task", TaskName: "未来自动任务", TaskDesc: "新任务描述", AcceptStatus: "not_accepted"},
+		},
+	}}}
+	out := GrowthTaskSummary(res)
+	unknown, ok := out["unknown_tasks"].([]growthUnknownTask)
+	if !ok || len(unknown) != 1 {
+		t.Fatalf("unknown_tasks=%#v", out["unknown_tasks"])
+	}
+	if unknown[0].TaskCode != "Future_Auto_Task" || unknown[0].TaskName != "未来自动任务" || unknown[0].Accounts != 1 {
+		t.Fatalf("unknown task=%+v", unknown[0])
+	}
+}

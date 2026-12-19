@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"strings"
 	"sync"
 	"time"
 
@@ -21,20 +22,24 @@ import (
 // 任务开关用「禁用」命名而非「启用」：零值 Config 即六类任务都启用（hours 回落默认），
 // 与引入开关前的行为逐字一致（老调用方/老测试无需改动）。
 type Config struct {
-	Pool           *pool.Pool
+	Pool *pool.Pool
 	// ShouldRefresh 该账号是否允许本实例刷新 token（nil = 全部允许）。
 	// 由 gateway 注入：账本里有该号（owner=external）时返回 false，
 	// 避免与 wb-switch 各刷一次、互相作废 refresh_token（详见 server/owner.go）。
-	ShouldRefresh func(uid string) bool
-	Upstream       *upstream.Client
-	CheckinHours   []int // 默认 [9, 21]
-	TravelHours    []int // 默认 [9,21]：一趟派出 + 一趟领奖闭环
-	ActivityHours  []int // 默认 [10]
-	KeepaliveHours []int // 默认 [22]
-	SchoolHours    []int // 默认 [12]：开学季任务（迁移自系统 crontab）
-	CatHours       []int // 默认 [1]：夜猫子任务（迁移自系统 crontab）
-	GrowthHours    []int // 默认 [1]：通用成长任务扫描 + 领取已完成（默认关闭）
+	ShouldRefresh    func(uid string) bool
+	Upstream         *upstream.Client
+	CheckinHours     []int // 默认 [9, 21]
+	TravelHours      []int // 默认 [9,21]：一趟派出 + 一趟领奖闭环
+	ActivityHours    []int // 默认 [10]
+	KeepaliveHours   []int // 默认 [22]
+	SchoolHours      []int // 默认 [12]：开学季任务（迁移自系统 crontab）
+	CatHours         []int // 默认 [1]：夜猫子任务（迁移自系统 crontab）
+	GrowthHours      []int // 默认 [1]：通用成长任务扫描 + 领取已完成（默认关闭）
 	QoderCreditHours []int // 默认 [10]：Qoder「每天领 100 Credits」活动领取
+	// GlobalCheckinHours / GlobalCheckinMinute：WBA（realm=global）独立签到排程，
+	// 默认 [0] + 30 = 每天本地 00:30；与 CN 的 CheckinHours 互不影响。
+	GlobalCheckinHours  []int // 默认 [0]
+	GlobalCheckinMinute int   // 默认 30（网关配置层缺省 30；<0 或 >59 归一为 30，显式 0 保留）
 	// ActivityReportCount 每号每次活跃上报的条数：领猫前置需 5 次对话，
 	// 默认 5 条同一 conversationId 内多轮上报把 chat_5 刷满；0/缺省=1 兼容旧行为。
 	ActivityReportCount int
@@ -67,6 +72,9 @@ type Config struct {
 	// QoderCreditEnabled 显式开启 Qoder 每日 Credits 领取（schedule.qoder_credit_enabled=true）。
 	// 默认 false：领取是写操作，只有用户显式开启才定时跑。
 	QoderCreditEnabled bool
+	// GlobalCheckinDisabled 显式关闭 WBA / realm=global 独立签到排程
+	// （schedule.global_checkin_enabled=false）：定时与启动补签一起停。
+	GlobalCheckinDisabled bool
 }
 
 // Scheduler 调度器。
@@ -118,6 +126,13 @@ func New(cfg Config) *Scheduler {
 	if len(cfg.QoderCreditHours) == 0 {
 		cfg.QoderCreditHours = []int{10}
 	}
+	if len(cfg.GlobalCheckinHours) == 0 {
+		cfg.GlobalCheckinHours = []int{0}
+	}
+	// 分钟允许 0（显式整点），只有非法值（<0 / >59）才归一为默认 30。
+	if cfg.GlobalCheckinMinute < 0 || cfg.GlobalCheckinMinute > 59 {
+		cfg.GlobalCheckinMinute = 30
+	}
 	// 0/缺省 = 1 条（兼容旧行为：每号每天 1 条上报点亮连登）。
 	if cfg.ActivityReportCount <= 0 {
 		cfg.ActivityReportCount = 1
@@ -166,6 +181,22 @@ func nextFire(now time.Time, hours []int) time.Time {
 	return earliest
 }
 
+// nextFireMinute 返回 now 之后最近的一个「整点 + minute 分钟」触发时间。
+// minute=0 时与 nextFire 同口径；支持小时列表跨日取最近。
+func nextFireMinute(now time.Time, hours []int, minute int) time.Time {
+	var earliest time.Time
+	for _, h := range hours {
+		t := time.Date(now.Year(), now.Month(), now.Day(), h, minute, 0, 0, now.Location())
+		if !t.After(now) {
+			t = t.AddDate(0, 0, 1)
+		}
+		if earliest.IsZero() || t.Before(earliest) {
+			earliest = t
+		}
+	}
+	return earliest
+}
+
 // taskKind 调度任务类型。
 type taskKind int
 
@@ -178,6 +209,7 @@ const (
 	taskCat
 	taskGrowth
 	taskQoderCredit
+	taskGlobalCheckin
 )
 
 // nextWake 返回 now 之后最近的唤醒时刻，以及该时刻需要执行的全部任务。
@@ -212,6 +244,9 @@ func (s *Scheduler) nextWake(now time.Time) (time.Time, []taskKind) {
 	}
 	if s.cfg.QoderCreditEnabled {
 		slots = append(slots, slot{nextFire(now, s.cfg.QoderCreditHours), taskQoderCredit})
+	}
+	if !s.cfg.GlobalCheckinDisabled {
+		slots = append(slots, slot{nextFireMinute(now, s.cfg.GlobalCheckinHours, s.cfg.GlobalCheckinMinute), taskGlobalCheckin})
 	}
 	var earliest time.Time
 	for _, sl := range slots {
@@ -323,6 +358,8 @@ func (s *Scheduler) dispatch(ctx context.Context, k taskKind) {
 		s.RunGrowthNow()
 	case taskQoderCredit:
 		s.runQoderCredit(ctx)
+	case taskGlobalCheckin:
+		s.RunGlobalCheckinNow()
 	}
 }
 
@@ -333,13 +370,54 @@ func (s *Scheduler) RunCheckinNow() {
 	}
 }
 
-// CheckinAll 全量签到：按需刷新 token → daily-checkin → 查余额 → 解冻冷却账号。
-// 冷却中的账号也参与（签到就是为了解冻它们）；禁用的跳过。
+// RunGlobalCheckinNow 定时触发的立即 WBA/global 签到：逐账号结果由 GlobalCheckinAll 记日志，
+// 此处只兜住"撞车跳过"（与 RunCheckinNow 同口径）。
+func (s *Scheduler) RunGlobalCheckinNow() {
+	if _, err := s.GlobalCheckinAll(); err != nil {
+		log.Printf("scheduled global checkin skipped: %v", err)
+	}
+}
+
+// isWorkBuddyAccount 该账号是否 WorkBuddy 体系（producer 为空或 "workbuddy"）。
+//
+// 签到 / 猫猫旅行 / 活跃上报都是 WorkBuddy 专属的福利任务：zcode / opencode / kilo /
+// qoder 不参加。以前没按 producer 门控（只判 token 非空），结果 qoder-01 被拿去
+// daily-checkin 吃 401 并计 fail、8 个 zcode 号被拿去打 /v2/report 与 buddy-info
+// 刷 401 错误日志。producer 为空是历史凭证的默认值（等同 workbuddy），必须放行。
+func isWorkBuddyAccount(a *auth.Auth) bool {
+	if a == nil {
+		return false
+	}
+	p := strings.ToLower(strings.TrimSpace(a.Producer()))
+	return p == "" || p == "workbuddy"
+}
+
+// checkinRealmMode 签到任务模式：CN 任务只服务 CN 账号，WBA/global 任务只服务 global 账号。
+type checkinRealmMode int
+
+const (
+	checkinModeCN checkinRealmMode = iota
+	checkinModeGlobal
+)
+
+// CheckinAll 全量 CN 签到：按需刷新 token → daily-checkin → 查余额 → 解冻冷却账号。
+// 冷却中的账号也参与（签到就是为了解冻它们）；禁用的与 global 的跳过，但 global 照旧读余额。
 // 同一时刻只允许一次签到在跑，重复调用返回 ErrBusy（防止手动触发与定时撞车重复打上游）。
 //
 // session dead 走 Pool.NoteSessionDead 的**连续计数**语义（与 keepalive 一致）：
 // 一次刷新失败不再立即杀号，连续 sessionDeadThreshold 次才禁用，刷新成功清计数。
 func (s *Scheduler) CheckinAll() ([]CheckinOutcome, error) {
+	return s.checkinAll(checkinModeCN)
+}
+
+// GlobalCheckinAll 全量 WBA/global 签到：所有 IsGlobal 账号（含 Disabled=true，不含无凭证者），
+// CN 与非 WorkBuddy 账号跳过；其余刷新 token / daily-checkin / 查余额 / 解冻链路与 CN 签到一致。
+func (s *Scheduler) GlobalCheckinAll() ([]CheckinOutcome, error) {
+	return s.checkinAll(checkinModeGlobal)
+}
+
+// checkinAll 是 CN / global 两类签到任务共用的遍历主体。
+func (s *Scheduler) checkinAll(mode checkinRealmMode) ([]CheckinOutcome, error) {
 	if !s.checkinMu.TryLock() {
 		return nil, ErrBusy
 	}
@@ -349,103 +427,137 @@ func (s *Scheduler) CheckinAll() ([]CheckinOutcome, error) {
 	out := make([]CheckinOutcome, 0, len(statuses))
 	var okN, alreadyN, failN, skipN int
 	for _, st := range statuses {
-		oc := CheckinOutcome{UID: st.UID, Nickname: st.Nickname}
-		if st.Disabled {
-			oc.Status, oc.Detail = CheckinSkipped, "disabled"
-			skipN++
-			out = append(out, oc)
-			continue
-		}
-		a := s.cfg.Pool.AuthByUID(st.UID)
-		if a == nil || a.RefreshTokenValue() == "" {
-			oc.Status, oc.Detail = CheckinSkipped, "no credentials"
-			skipN++
-			out = append(out, oc)
-			continue
-		}
-		// D4 门控：realm=global 账号**无签到体系**，跳过 daily-checkin（不发起该上游调用，
-		// 避免风控）。经 auth.Realm() 统一判定：逃生门（global.enabled=false）下 global
-		// 账号被降级为 cn、按 CN 处理——这是 D5 逃生门的刻意语义。
-		//
-		// 但**不能连余额一起跳过**（曾经就是这个 bug）：余额只由这条路径写进号池，
-		// global 号跳过整段就永远 credits=0，于是 weightOf 的余额因子恒为 0、
-		// ReenableIfCredits 也永远不会因余额恢复而解冻——「查得到余额却不参与选号」
-		// 的自相矛盾状态。实测 4 个 global 号 /admin/credits 实时显示 606/546，
-		// state.json 里却是 0。所以拆成两步：global 只跳签到，照样读余额。
-		if a.IsGlobal() {
-			oc.Status, oc.Detail = CheckinSkipped, "global（无签到体系，仅读余额）"
-			skipN++
-			if s.refreshBalance(st.UID, a, &oc) {
-				switch oc.Status {
-				case CheckinOK, CheckinAlready:
-					alreadyN++
-				default:
-					failN++
-				}
-			}
-			out = append(out, oc)
-			continue
-		}
-		// 停机跨过 token 有效期（关机过夜/容器长期停跑）时先补一次刷新，否则签到必然 401 白跑。
-		// refresh_disabled / owner=external 时跳过（外部负责刷新）。
-		if s.shouldRefresh(st.UID) && a.NeedsRefresh(checkinRefreshSkew) {
-			if err := s.cfg.Upstream.RefreshToken(a); err != nil {
-				log.Printf("checkin %s refresh: %v", logfmt.Label(st.UID, st.Nickname), err)
-				var ue *upstream.Error
-				if errors.As(err, &ue) && ue.Kind == upstream.ErrSessionDead {
-					if s.cfg.Pool.NoteSessionDead(st.UID) {
-						log.Printf("WARN: checkin %s: 连续 %d 次 12153 session dead — 禁用", logfmt.Label(st.UID, st.Nickname), pool.SessionDeadThreshold())
-					}
-				}
-				// 刷新只是"提前补票"：token 若仍有效，继续照常签到（否则刷新接口抖动
-				// 会让本可成功的签到被白白跳过）；真正过期才判定失败。
-				if a.NeedsRefresh(0) {
-					oc.Status, oc.Detail = CheckinFail, "refresh: "+err.Error()
-					failN++
-					out = append(out, oc)
-					continue
-				}
-			} else {
-				a.BackfillRealm() // 老 auth 空 realm → 落盘前补标识（幂等：已有不动）
-				if err := a.SaveAtomic(); err != nil {
-					// 刷新成功但落盘失败：重启会用旧 token，必须暴露。
-					log.Printf("checkin %s save: %v", logfmt.Label(st.UID, st.Nickname), err)
-				}
-			}
-		}
-		// 签到返回错误（含"今天已签到"）也继续查余额：余额恢复即可解冻账号。
-		if err := s.cfg.Upstream.DailyCheckin(a); err != nil {
-			if upstream.IsAlreadyCheckin(err) {
-				// "今天已签到"是幂等成功，不是错误：不填 detail，免得回执里
-				// 出现一整段 400 报文、被误读成签到失败。
-				oc.Status = CheckinAlready
-			} else {
-				oc.Status = CheckinFail
-				oc.Detail = err.Error()
-				log.Printf("checkin %s: %v", logfmt.Label(st.UID, st.Nickname), err)
-			}
-		} else {
-			oc.Status = CheckinOK
-		}
-		// 分桶查余额（与 global 分支共用 refreshBalance，避免两处漂移）。
-		if !s.refreshBalance(st.UID, a, &oc) {
-			failN++
-			out = append(out, oc)
-			continue
-		}
+		oc := s.checkinOneMode(st, mode)
+		// 计数统一由最终状态推导（与旧逻辑等价：refresh 失败/资源查询失败都会被
+		// refreshBalance 置为 CheckinFail、被计进 failN）。
 		switch oc.Status {
 		case CheckinOK:
 			okN++
 		case CheckinAlready:
 			alreadyN++
-		default:
+		case CheckinFail:
 			failN++
+		default:
+			skipN++
 		}
 		out = append(out, oc)
 	}
-	log.Printf("checkin done: total=%d ok=%d already=%d fail=%d skipped=%d",
-		len(statuses), okN, alreadyN, failN, skipN)
+	if mode == checkinModeGlobal {
+		log.Printf("global checkin done: total=%d ok=%d already=%d fail=%d skipped=%d",
+			len(statuses), okN, alreadyN, failN, skipN)
+	} else {
+		log.Printf("checkin done: total=%d ok=%d already=%d fail=%d skipped=%d",
+			len(statuses), okN, alreadyN, failN, skipN)
+	}
 	return out, nil
+}
+
+// CheckinOne 手动给单个 CN 账号签到（管理页「立即签到」/ POST /admin/accounts/{uid}/checkin）。
+// 与 CN 全量签到同口径（相同的 producer/global 门控、refresh 所有权、失败计数语义），
+// 只处理这一个号；与全量签到撞车时返回 ErrBusy。WBA 账号走独立的 GlobalCheckinAll 定时任务。
+func (s *Scheduler) CheckinOne(uid string) (CheckinOutcome, error) {
+	if !s.checkinMu.TryLock() {
+		return CheckinOutcome{}, ErrBusy
+	}
+	defer s.checkinMu.Unlock()
+	for _, st := range s.cfg.Pool.List() {
+		if st.UID == uid {
+			return s.checkinOne(st), nil
+		}
+	}
+	return CheckinOutcome{}, fmt.Errorf("account not found: %s", uid)
+}
+
+// checkinOne 单账号 CN 签到逻辑（手动入口与 CN 定时任务共用；保留 CN 既有 global 跳过语义）。
+func (s *Scheduler) checkinOne(st pool.Status) CheckinOutcome {
+	return s.checkinOneMode(st, checkinModeCN)
+}
+
+// checkinOneMode 单账号签到逻辑（CheckinAll / GlobalCheckinAll / CheckinOne 共用）。
+func (s *Scheduler) checkinOneMode(st pool.Status, mode checkinRealmMode) CheckinOutcome {
+	oc := CheckinOutcome{UID: st.UID, Nickname: st.Nickname}
+	// CN 签到仍跳过禁用账号；WBA/global 签到按设计包含 Disabled=true（仅要求有凭证）。
+	if mode == checkinModeCN && st.Disabled {
+		oc.Status, oc.Detail = CheckinSkipped, "disabled"
+		return oc
+	}
+	a := s.cfg.Pool.AuthByUID(st.UID)
+	if a == nil || a.RefreshTokenValue() == "" {
+		oc.Status, oc.Detail = CheckinSkipped, "no credentials"
+		return oc
+	}
+	// producer 门控：非 WorkBuddy 号（zcode/opencode/kilo/qoder）没有签到体系，
+	// 不打 daily-checkin（以前只靠 refreshToken 是否为空过滤，qoder 有 refreshToken
+	// 被误打 401 计 fail）。Qoder 顺手刷一下余额（/quota/usage），失败只记日志。
+	if !isWorkBuddyAccount(a) {
+		oc.Status, oc.Detail = CheckinSkipped, "非 WorkBuddy 账号（无签到体系）"
+		if a.Producer() == upstream.ProducerQoder {
+			_ = s.refreshBalance(st.UID, a, &oc)
+		}
+		return oc
+	}
+	if mode == checkinModeGlobal {
+		// 独立 WBA 任务只负责 realm=global 的 WorkBuddy 账号；CN 账号跳过，不重复签到。
+		if !a.IsGlobal() {
+			oc.Status, oc.Detail = CheckinSkipped, "cn"
+			return oc
+		}
+	} else if a.IsGlobal() {
+		// CN 任务遇到 global：仍不发 daily-checkin，但照样读余额——余额只由这条路径写进号池，
+		// 整段跳过会令 credits 恒 0（权重因子为 0、余额恢复解冻也永不触发）。global 账号由
+		// 独立的 GlobalCheckinAll（默认每天 00:30 + 启动补签）负责真正签到。
+		oc.Status, oc.Detail = CheckinSkipped, "global（无签到体系，仅读余额）"
+		// 只读余额：成功/失败都保持 skipped（失败原因由 refreshBalance 追加进 detail）。
+		_ = s.refreshBalance(st.UID, a, &oc)
+		if oc.Status == CheckinFail {
+			oc.Status = CheckinSkipped
+		}
+		return oc
+	}
+	// 停机跨过 token 有效期（关机过夜/容器长期停跑）时先补一次刷新，否则签到必然 401 白跑。
+	// refresh_disabled / owner=external 时跳过（外部负责刷新）。
+	if s.shouldRefresh(st.UID) && a.NeedsRefresh(checkinRefreshSkew) {
+		if err := s.cfg.Upstream.RefreshToken(a); err != nil {
+			log.Printf("checkin %s refresh: %v", logfmt.Label(st.UID, st.Nickname), err)
+			var ue *upstream.Error
+			if errors.As(err, &ue) && ue.Kind == upstream.ErrSessionDead {
+				if s.cfg.Pool.NoteSessionDead(st.UID) {
+					log.Printf("WARN: checkin %s: 连续 %d 次 12153 session dead — 禁用", logfmt.Label(st.UID, st.Nickname), pool.SessionDeadThreshold())
+				}
+			}
+			// 刷新只是"提前补票"：token 若仍有效，继续照常签到（否则刷新接口抖动
+			// 会让本可成功的签到被白白跳过）；真正过期才判定失败。
+			if a.NeedsRefresh(0) {
+				oc.Status, oc.Detail = CheckinFail, "refresh: "+err.Error()
+				return oc
+			}
+		} else {
+			a.BackfillRealm() // 老 auth 空 realm → 落盘前补标识（幂等：已有不动）
+			if err := a.SaveAtomic(); err != nil {
+				// 刷新成功但落盘失败：重启会用旧 token，必须暴露。
+				log.Printf("checkin %s save: %v", logfmt.Label(st.UID, st.Nickname), err)
+			}
+		}
+	}
+	// 签到返回错误（含"今天已签到"）也继续查余额：余额恢复即可解冻账号。
+	if err := s.cfg.Upstream.DailyCheckin(a); err != nil {
+		if upstream.IsAlreadyCheckin(err) {
+			// "今天已签到"是幂等成功，不是错误：不填 detail，免得回执里
+			// 出现一整段 400 报文、被误读成签到失败。
+			oc.Status = CheckinAlready
+		} else {
+			oc.Status = CheckinFail
+			oc.Detail = err.Error()
+			log.Printf("checkin %s: %v", logfmt.Label(st.UID, st.Nickname), err)
+		}
+	} else {
+		oc.Status = CheckinOK
+	}
+	// 分桶查余额（与 global 分支共用 refreshBalance，避免两处漂移）。
+	if !s.refreshBalance(st.UID, a, &oc) {
+		return oc
+	}
+	return oc
 }
 
 // refreshBalance 查一个号的积分余额并写回号池（总量 + 快过期分桶），返回是否成功。
@@ -544,6 +656,9 @@ func (s *Scheduler) runActivity(ctx context.Context) {
 		a := s.cfg.Pool.AuthByUID(st.UID)
 		if a == nil || a.AccessTokenValue() == "" {
 			continue
+		}
+		if !isWorkBuddyAccount(a) {
+			continue // 活跃上报是 WorkBuddy 连登/领猫体系：zcode/opencode/kilo/qoder 不参与
 		}
 		// global 账号同样上报（PR #45 实测国际版 /v2/report 在 workbuddy.ai 上 code=0 OK，
 		// 点亮连登）；realmBase 路由/头由 upstream.billingJSON/BillingHeaders 按 realm 切。

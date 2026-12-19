@@ -23,6 +23,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -30,6 +31,7 @@ import (
 	"free2api/internal/auth"
 	"free2api/internal/pool"
 	"free2api/internal/source"
+	"free2api/internal/upstream"
 )
 
 // creditsTTL 余额缓存有效期。手动「刷新余额」不受它限制（强制重查）。
@@ -199,16 +201,36 @@ func (h *Handler) collectCredits() []creditRow {
 			out[i].RealmStored = "global"
 		}
 		wg.Add(1)
-		go func(i int, a *auth.Auth) {
+		uid := st.UID
+		isWB := st.Producer == "" || st.Producer == "workbuddy"
+		go func(i int, a *auth.Auth, uid string) {
 			defer wg.Done()
 			remain, used, size, packs, expiring, urgentCredit, err := h.cfg.Upstream.UserResourceFull(a, soon, urgent)
 			if err != nil {
 				msg := humanizeUpstreamErr(err.Error())
 				if globalForcedCN {
 					msg = "国际版号（workbuddy.ai）被 global.enabled=false 强制按 CN 路由，上游必然拒绝：" + msg
+				} else if isWB {
+					// billing 只读接口返回 401/403 与体检同口径：上游不认这把凭证。
+					// 标 credential_invalid 让账号退出选号并显示「登录已失效」。
+					// 网络错误/5xx 不动状态（不确定）。
+					var ue *upstream.Error
+					if asUpstreamError(err, &ue) &&
+						(ue.Status == http.StatusUnauthorized || ue.Status == http.StatusForbidden) {
+						h.cfg.Pool.SetCredentialInvalid(uid, true, "余额接口 "+strconv.Itoa(ue.Status)+"："+
+							truncateDetail(humanizeUpstreamErr(ue.Error()), 120))
+					}
 				}
 				out[i].Error = msg
 				return
+			}
+			// 余额读成功说明凭证有效：清掉之前体检/请求 401 留下的失效标记。
+			// 只清非 wb-switch 的标记——账本标 needs_relogin 时以账本为准。
+			if isWB {
+				if cur, ok := h.cfg.Pool.Status(uid); ok && cur.CredentialInvalid &&
+					!strings.HasPrefix(cur.CredentialReason, "wb-switch 标记登录已失效") {
+					h.cfg.Pool.SetCredentialInvalid(uid, false, "")
+				}
 			}
 			out[i].Remain = remain
 			out[i].Expiring = expiring
@@ -219,7 +241,7 @@ func (h *Handler) collectCredits() []creditRow {
 				out[i].Total, out[i].Used = &s, &u
 			}
 			out[i].OK = true
-		}(i, a)
+		}(i, a, uid)
 	}
 	wg.Wait()
 	return out

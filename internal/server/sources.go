@@ -496,6 +496,15 @@ func (h *Handler) adminSourceImport(w http.ResponseWriter, r *http.Request) {
 			opt.Producer = source.ProducerOpenCode
 		}
 		res, err = source.ImportOpenCodeAs(h.openCodeAuthPath(), h.cfg.AuthDir, body.IDs, opt)
+	case "opencode-keys":
+		// 批量导入多把 OpenCode Zen key（一行一把，支持 # 注释 / JSON 数组）。
+		if opt.Method == "" {
+			opt.Method = source.MethodFile
+		}
+		if opt.Producer == "" {
+			opt.Producer = source.ProducerOpenCode
+		}
+		res, err = source.ImportOpenCodeKeysAs(h.cfg.AuthDir, source.ParseOpenCodeKeys(body.Text), opt)
 	case "kilo":
 		// Kilo 免费层无需账号：导入的就是那条匿名占位号（幂等）。
 		if opt.Method == "" {
@@ -513,7 +522,15 @@ func (h *Handler) adminSourceImport(w http.ResponseWriter, r *http.Request) {
 		if opt.Method == "" {
 			opt.Method = source.MethodFile
 		}
-		res, err = source.ImportJSONAs(h.cfg.AuthDir, []byte(body.Text), body.IDs, opt)
+		if looksLikeOpenCodeKeyList(body.Text) {
+			// 粘贴框里直接贴多行 oc_sk_... key：自动按 OpenCode Zen 多 key 导入。
+			if opt.Producer == "" {
+				opt.Producer = source.ProducerOpenCode
+			}
+			res, err = source.ImportOpenCodeKeysAs(h.cfg.AuthDir, source.ParseOpenCodeKeys(body.Text), opt)
+		} else {
+			res, err = source.ImportJSONAs(h.cfg.AuthDir, []byte(body.Text), body.IDs, opt)
+		}
 	default:
 		writeOpenAIError(w, http.StatusBadRequest, "invalid_request", "unknown kind: "+body.Kind)
 		return
@@ -560,6 +577,54 @@ func (h *Handler) openCodeAuthPath() string {
 		return p
 	}
 	return source.DefaultOpenCodeAuthPath()
+}
+
+// openCodeKeysPath OpenCode Zen 多 key 文件路径（config 覆盖 > <auth_dir 上级>/data/opencode-keys.txt）。
+func (h *Handler) openCodeKeysPath() string {
+	if p := strings.TrimSpace(h.cfg.OpenCodeKeysPath); p != "" {
+		return p
+	}
+	if d := strings.TrimSpace(h.cfg.AuthDir); d != "" {
+		return filepath.Join(filepath.Dir(d), "data", "opencode-keys.txt")
+	}
+	return source.DefaultOpenCodeKeysPath()
+}
+
+// looksLikeOpenCodeKeyList 判断粘贴文本是不是「纯 key 列表」（每行 oc_sk_... 或 JSON 字符串数组），
+// 用于粘贴框自动分诊到 OpenCode 多 key 导入，避免把 key 当 JSON 账号解析报错。
+func looksLikeOpenCodeKeyList(text string) bool {
+	t := strings.TrimSpace(strings.TrimPrefix(text, "\ufeff"))
+	if t == "" || strings.HasPrefix(t, "{") {
+		return false
+	}
+	if strings.HasPrefix(t, "[") {
+		var arr []string
+		if json.Unmarshal([]byte(t), &arr) != nil || len(arr) == 0 {
+			return false
+		}
+		for _, k := range arr {
+			if !strings.HasPrefix(strings.TrimSpace(k), "oc_sk_") {
+				return false
+			}
+		}
+		return true
+	}
+	saw := false
+	for _, line := range strings.Split(t, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, "//") {
+			continue
+		}
+		if i := strings.IndexAny(line, " \t"); i > 0 {
+			line = line[:i]
+		}
+		line = strings.Trim(line, " \t\r\n,\"'")
+		if !strings.HasPrefix(line, "oc_sk_") {
+			return false
+		}
+		saw = true
+	}
+	return saw
 }
 
 // zcodeDir zcode-switch 账号目录（config 指定优先，否则本机默认路径）。

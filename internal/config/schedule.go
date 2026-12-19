@@ -14,14 +14,16 @@ import "fmt"
 // cmd/server 与 cmd/activity 共用本结构，默认值由 DefaultSchedule 填充、
 // 缺省归一由 Normalize 完成——两命令走同一份语义，不再各自复制。
 type Schedule struct {
-	CheckinHours   []int `json:"checkin_hours"`   // [9,21]
-	TravelHours    []int `json:"travel_hours"`    // [9,21]
-	ActivityHours  []int `json:"activity_hours"`  // [10]
-	KeepaliveHours []int `json:"keepalive_hours"` // [22]
-	SchoolHours    []int `json:"school_hours"`    // [12] 开学季任务（迁移自 school/cat 两条系统 crontab）
-	CatHours       []int `json:"cat_hours"`       // [1] 夜猫窗口 23-08 CST，01:00 窗口内补 1 次
-	GrowthHours    []int `json:"growth_hours"`    // [1] 通用成长任务扫描 + 领取已完成（默认关闭）
-	QoderCreditHours []int `json:"qoder_credit_hours"` // [10] Qoder 每日 100 Credits 领取
+	CheckinHours        []int `json:"checkin_hours"`         // [9,21]
+	TravelHours         []int `json:"travel_hours"`          // [9,21]
+	ActivityHours       []int `json:"activity_hours"`        // [10]
+	KeepaliveHours      []int `json:"keepalive_hours"`       // [22]
+	SchoolHours         []int `json:"school_hours"`          // [12] 开学季任务（迁移自 school/cat 两条系统 crontab）
+	CatHours            []int `json:"cat_hours"`             // [1] 夜猫窗口 23-08 CST，01:00 窗口内补 1 次
+	GrowthHours         []int `json:"growth_hours"`          // [1] 通用成长任务扫描 + 领取已完成（默认关闭）
+	QoderCreditHours    []int `json:"qoder_credit_hours"`    // [10] Qoder 每日 100 Credits 领取
+	GlobalCheckinHours  []int `json:"global_checkin_hours"`  // [0] WBA / realm=global 每日签到小时（默认 00:30）
+	GlobalCheckinMinute int   `json:"global_checkin_minute"` // 30 WBA / realm=global 每日签到分钟（0-59）
 	// CheckinEnabled/TravelEnabled/ActivityEnabled/KeepaliveEnabled/SchoolEnabled/CatEnabled
 	// 显式禁用开关（缺省 true）。
 	//
@@ -41,6 +43,9 @@ type Schedule struct {
 	GrowthEnabled bool `json:"growth_enabled"`
 	// QoderCreditEnabled Qoder 每日 Credits 领取默认关闭：领取是写操作，用户显式开启后再定时跑。
 	QoderCreditEnabled bool `json:"qoder_credit_enabled"`
+	// GlobalCheckinEnabled WBA / realm=global 每日签到默认开启：独立于 CN 签到，默认每天 00:30，
+	// 启动时异步补签一次；false = 同时停掉定时与启动补签。
+	GlobalCheckinEnabled bool `json:"global_checkin_enabled"`
 	// ActivityReportCount 每号每次活跃上报的条数：领猫前置需 5 次对话，
 	// 默认 5 条把 chat_5 刷满；0/缺省=1 兼容旧行为。
 	ActivityReportCount int `json:"activity_report_count"`
@@ -55,23 +60,26 @@ type Schedule struct {
 // ActivityReportCount 默认 5：领猫前置需 5 次对话，5 连发刷满 chat_5。
 func DefaultSchedule() Schedule {
 	return Schedule{
-		CheckinHours:        []int{9, 21},
-		TravelHours:         []int{9, 21},
-		ActivityHours:       []int{10},
-		KeepaliveHours:      []int{22},
-		SchoolHours:         []int{12},
-		CatHours:            []int{1},
-		GrowthHours:         []int{1},
-		QoderCreditHours:    []int{10},
-		CheckinEnabled:      true,
-		TravelEnabled:       true,
-		ActivityEnabled:     true,
-		KeepaliveEnabled:    true,
-		SchoolEnabled:       true,
-		CatEnabled:          true,
-		GrowthEnabled:       false,
-		QoderCreditEnabled:  false,
-		ActivityReportCount: 5, // 领猫前置需 5 次对话，5 连发刷满 chat_5
+		CheckinHours:         []int{9, 21},
+		TravelHours:          []int{9, 21},
+		ActivityHours:        []int{10},
+		KeepaliveHours:       []int{22},
+		SchoolHours:          []int{12},
+		CatHours:             []int{1},
+		GrowthHours:          []int{1},
+		QoderCreditHours:     []int{10},
+		GlobalCheckinHours:   []int{0},
+		GlobalCheckinMinute:  30,
+		CheckinEnabled:       true,
+		TravelEnabled:        true,
+		ActivityEnabled:      true,
+		KeepaliveEnabled:     true,
+		SchoolEnabled:        true,
+		CatEnabled:           true,
+		GrowthEnabled:        false,
+		QoderCreditEnabled:   false,
+		GlobalCheckinEnabled: true,
+		ActivityReportCount:  5, // 领猫前置需 5 次对话，5 连发刷满 chat_5
 	}
 }
 
@@ -104,6 +112,9 @@ func (s *Schedule) Normalize() error {
 	}
 	if len(s.QoderCreditHours) == 0 {
 		s.QoderCreditHours = []int{10}
+	}
+	if len(s.GlobalCheckinHours) == 0 {
+		s.GlobalCheckinHours = []int{0}
 	}
 	// 0/负数 → 1 条（兼容旧行为：每号每天 1 条上报点亮连登）。
 	if s.ActivityReportCount <= 0 {
@@ -139,7 +150,16 @@ func (s *Schedule) validateHours() error {
 	if err := checkHourRange("schedule.growth_hours", "growth_enabled", s.GrowthHours); err != nil {
 		return err
 	}
-	return checkHourRange("schedule.qoder_credit_hours", "qoder_credit_enabled", s.QoderCreditHours)
+	if err := checkHourRange("schedule.qoder_credit_hours", "qoder_credit_enabled", s.QoderCreditHours); err != nil {
+		return err
+	}
+	if err := checkHourRange("schedule.global_checkin_hours", "global_checkin_enabled", s.GlobalCheckinHours); err != nil {
+		return err
+	}
+	if s.GlobalCheckinMinute < 0 || s.GlobalCheckinMinute > 59 {
+		return fmt.Errorf("schedule.global_checkin_minute: %d 不是合法分钟（0-59）；如要关闭该任务请设 schedule.global_checkin_enabled=false", s.GlobalCheckinMinute)
+	}
+	return nil
 }
 
 func checkHourRange(field, switchKey string, hours []int) error {

@@ -167,6 +167,7 @@ func TestScheduleViewDefaultsNoSection(t *testing.T) {
 			Key     string `json:"key"`
 			Enabled bool   `json:"enabled"`
 			Hours   []int  `json:"hours"`
+			Minute  int    `json:"minute"`
 		} `json:"tasks"`
 	}
 	if err := json.Unmarshal(rec.Body.Bytes(), &v); err != nil {
@@ -175,8 +176,23 @@ func TestScheduleViewDefaultsNoSection(t *testing.T) {
 	if !v.Readable || v.Explicit {
 		t.Errorf("readable=%v explicit=%v", v.Readable, v.Explicit)
 	}
-	if len(v.Tasks) != 7 {
-		t.Fatalf("tasks=%d want 7", len(v.Tasks))
+	if len(v.Tasks) != 8 {
+		t.Fatalf("tasks=%d want 8", len(v.Tasks))
+	}
+	hasGlobal := false
+	for _, task := range v.Tasks {
+		if task.Key == "global_checkin" {
+			hasGlobal = true
+			if task.Minute != 30 {
+				t.Errorf("global_checkin minute=%d want 30", task.Minute)
+			}
+			if !task.Enabled {
+				t.Error("global_checkin 默认应启用")
+			}
+		}
+	}
+	if !hasGlobal {
+		t.Error("tasks 缺少 global_checkin")
 	}
 	for _, task := range v.Tasks {
 		if task.Key == "growth" {

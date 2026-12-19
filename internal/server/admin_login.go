@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/cookiejar"
 	"os"
 	"path/filepath"
 	"strings"
@@ -49,6 +50,12 @@ type loginSession struct {
 	Done      bool
 	Err       string
 	Account   map[string]any
+	// client 会话级 HTTP 客户端（带 cookie jar）：与 cmd/login 一致，state/token/account
+	// 三次调用必须共享同一套 cookie，否则上游可能认不出是同一个授权会话。
+	client *http.Client
+	// pollMu 串行化同一会话的并发轮询（定时轮询 + 用户点「手动检查」可能同时到达，
+	// 并发消费同一个一次性 state 会导致后到的请求报错/拿不到账号）。
+	pollMu sync.Mutex
 }
 
 type loginStore struct {
@@ -99,7 +106,21 @@ func loginRealmBase(realm string) (base, origin string) {
 	return loginUpstreamBaseCN, loginOriginRefererCN
 }
 
-// loginDoJSON 带上游要求的那套头（Origin/Referer/X-Requested-With/UA）。
+// loginAPIError 上游 {code,msg,data} 信封里 code != 0 的业务错误（如 11217 login ing...）。
+type loginAPIError struct {
+	Code int
+	Msg  string
+}
+
+func (e *loginAPIError) Error() string {
+	return fmt.Sprintf("upstream code=%d msg=%s", e.Code, e.Msg)
+}
+
+// loginDoJSON 带上游要求的那套头（Origin/Referer/X-Requested-With/UA），
+// 并按上游 {code,msg,data} 信封解包：code!=0 返回 *loginAPIError；code==0 返回 data。
+// 兼容上游直接返回顶层 JSON（无 code 字段时原样返回）。
+// 之前这里没解包：token 端点完成时返回 {code:0,data:{accessToken...}} 会被当成空 token，
+// 导致前端永远停在「等待登录」，即使浏览器已经显示登录成功——与 cmd/login 的 doJSON 对齐。
 func loginDoJSON(client *http.Client, method, url, origin string, extra map[string]string, body io.Reader) ([]byte, int, error) {
 	req, err := http.NewRequest(method, url, body)
 	if err != nil {
@@ -123,7 +144,26 @@ func loginDoJSON(client *http.Client, method, url, origin string, extra map[stri
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return raw, resp.StatusCode, fmt.Errorf("upstream %d: %s", resp.StatusCode, strings.TrimSpace(string(raw[:min(len(raw), 200)])))
 	}
+	var env struct {
+		Code int             `json:"code"`
+		Msg  string          `json:"msg"`
+		Data json.RawMessage `json:"data"`
+	}
+	if err := json.Unmarshal(raw, &env); err != nil {
+		return raw, resp.StatusCode, nil // 非 JSON 信封：原样交给调用方判定
+	}
+	if env.Code != 0 {
+		return env.Data, resp.StatusCode, &loginAPIError{Code: env.Code, Msg: env.Msg}
+	}
+	if len(env.Data) > 0 && strings.TrimSpace(string(env.Data)) != "null" {
+		return env.Data, resp.StatusCode, nil
+	}
 	return raw, resp.StatusCode, nil
+}
+
+func newLoginHTTPClient() *http.Client {
+	jar, _ := cookiejar.New(nil)
+	return &http.Client{Timeout: 20 * time.Second, Jar: jar}
 }
 
 func min(a, b int) int {
@@ -152,39 +192,62 @@ func (h *Handler) adminLoginStart(w http.ResponseWriter, r *http.Request) {
 	}
 	base, origin := loginRealmBase(realm)
 
-	client := &http.Client{Timeout: 20 * time.Second}
+	client := newLoginHTTPClient()
 	raw, _, err := loginDoJSON(client, http.MethodPost, base+"/v2/plugin/auth/state?platform=CLI", origin, nil, bytes.NewReader([]byte("{}")))
 	if err != nil {
 		writeOpenAIError(w, http.StatusBadGateway, "upstream_unavailable", "向授权服务要 state 失败："+err.Error())
 		return
 	}
-	// 上游是包裹结构：{code, msg, requestId, data:{state, authUrl}}。
-	// 直接按顶层解析会拿不到值（实测踩过：报「缺 state/authUrl」而其实有）。
-	var wrap struct {
-		Code int    `json:"code"`
-		Msg  string `json:"msg"`
-		Data struct {
-			State   string `json:"state"`
-			AuthURL string `json:"authUrl"`
-		} `json:"data"`
+	// loginDoJSON 已解包 {code,msg,data}，raw 直接是 data:{state, authUrl}。
+	var st struct {
+		State   string `json:"state"`
+		AuthURL string `json:"authUrl"`
 	}
-	if json.Unmarshal(raw, &wrap) != nil || wrap.Data.State == "" || wrap.Data.AuthURL == "" {
+	if json.Unmarshal(raw, &st) != nil || st.State == "" || st.AuthURL == "" {
 		writeOpenAIError(w, http.StatusBadGateway, "upstream_bad_response",
-			"授权服务返回缺 state/authUrl（code="+fmt.Sprintf("%d", wrap.Code)+" msg="+wrap.Msg+"）")
+			"授权服务返回缺 state/authUrl")
 		return
 	}
-	st := wrap.Data
 
 	sess := &loginSession{
 		ID: newLoginID(), Realm: realm, State: st.State, AuthURL: st.AuthURL,
 		Note: strings.TrimSpace(in.Note), Overwrite: in.Overwrite, Created: time.Now(),
+		client: client,
 	}
 	loginSessions.put(sess)
 
-	writeJSON(w, http.StatusOK, map[string]any{
-		"id": sess.ID, "url": sess.AuthURL, "realm": realm,
+	openErr := ""
+	if in.Open {
+		// 在系统默认浏览器（Edge/Chrome）打开授权页，复用用户已有登录态/密码管理器；
+		// 不能用前端 window.open —— 桌面端 WebView2 里会开一个隔离的新窗口，
+		// 登录成功后的会话与系统浏览器不共享，用户也分不清该回哪里。
+		if err := openSystemBrowser(st.AuthURL); err != nil {
+			openErr = "系统浏览器没打开：" + err.Error()
+		}
+	}
+	resp := map[string]any{
+		"id": sess.ID, "url": st.AuthURL, "realm": realm,
 		"expires_in": int(loginSessionTTL.Seconds()),
-	})
+	}
+	if openErr != "" {
+		resp["open_error"] = openErr
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+// adminLoginOpen POST /admin/login/open?id=… 用系统默认浏览器重新打开当前会话的授权页。
+func (h *Handler) adminLoginOpen(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.URL.Query().Get("id"))
+	sess := loginSessions.get(id)
+	if sess == nil {
+		writeOpenAIError(w, http.StatusNotFound, "not_found", "登录会话不存在或已过期")
+		return
+	}
+	if err := openSystemBrowser(sess.AuthURL); err != nil {
+		writeOpenAIError(w, http.StatusBadGateway, "open_browser_failed", "系统浏览器没打开："+err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "url": sess.AuthURL})
 }
 
 // adminLoginPoll GET /admin/login/poll?id=…
@@ -196,6 +259,8 @@ func (h *Handler) adminLoginPoll(w http.ResponseWriter, r *http.Request) {
 		writeOpenAIError(w, http.StatusNotFound, "not_found", "登录会话不存在或已过期")
 		return
 	}
+	sess.pollMu.Lock()
+	defer sess.pollMu.Unlock()
 	if sess.Done {
 		writeJSON(w, http.StatusOK, map[string]any{"status": "done", "account": sess.Account})
 		return
@@ -206,10 +271,15 @@ func (h *Handler) adminLoginPoll(w http.ResponseWriter, r *http.Request) {
 	}
 
 	base, origin := loginRealmBase(sess.Realm)
-	client := &http.Client{Timeout: 15 * time.Second}
+	client := sess.client
+	if client == nil {
+		client = newLoginHTTPClient()
+		sess.client = client
+	}
 	tokRaw, status, err := loginDoJSON(client, http.MethodGet, base+"/v2/plugin/auth/token?state="+sess.State, origin, nil, nil)
 	if err != nil {
-		// 上游在「还没登录」时返回非 2xx（code != 0），这不是错误，只是 pending。
+		// 上游在「还没登录」时返回 HTTP 200 + code=11217（login ing...），这是 pending 不是错误；
+		// 其它 4xx 业务码也按 pending 处理，等用户去浏览器完成授权。
 		if status == 0 || status >= 500 {
 			sess.Err = "上游 token 端点不可用：" + err.Error()
 			writeJSON(w, http.StatusOK, map[string]any{"status": "error", "error": sess.Err})
@@ -229,18 +299,23 @@ func (h *Handler) adminLoginPoll(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 拿 uid / nickname
+	// 拿 uid / nickname（loginDoJSON 已解包 data，acctRaw 直接是 {uid,enterpriseId,nickname...}）
 	var acct struct {
 		UID          string `json:"uid"`
 		EnterpriseID string `json:"enterpriseId"`
 		Nickname     string `json:"nickname"`
 	}
-	if acctRaw, _, errAcct := loginDoJSON(client, http.MethodGet, base+"/v2/plugin/login/account?state="+sess.State, origin,
-		map[string]string{"Authorization": "Bearer " + tok.AccessToken}, nil); errAcct == nil {
+	acctRaw, _, errAcct := loginDoJSON(client, http.MethodGet, base+"/v2/plugin/login/account?state="+sess.State, origin,
+		map[string]string{"Authorization": "Bearer " + tok.AccessToken}, nil)
+	if errAcct == nil {
 		_ = json.Unmarshal(acctRaw, &acct)
 	}
 	if acct.UID == "" {
-		sess.Err = "登录成功但拿不到账号 UID"
+		if errAcct != nil {
+			sess.Err = "登录成功但读取账号信息失败：" + errAcct.Error()
+		} else {
+			sess.Err = "登录成功但拿不到账号 UID"
+		}
 		writeJSON(w, http.StatusOK, map[string]any{"status": "error", "error": sess.Err})
 		return
 	}
