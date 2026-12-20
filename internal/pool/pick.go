@@ -79,6 +79,26 @@ func (p *Pool) pick(tried map[string]bool, reqModel, realm, producer string, fre
 		// （熔断/冷却共用 expiry 口径，取较早截止者）。禁用的账号永不参与兜底。
 		return p.pickEarliestExpiryLocked(tried, now, realm, producer)
 	}
+	// F2A 自有凭证优先：只要还有非借用的 healthy 候选（f2a 自有/导入/其它生产者），
+	// 就先把 wb-switch 只读借来的号排后；自有号全部冷却/失效时才轮到借用号。
+	if len(cands) > 1 {
+		hasOwned := false
+		for _, e := range cands {
+			if e.a.CredentialOwner() != "wb-switch" {
+				hasOwned = true
+				break
+			}
+		}
+		if hasOwned {
+			kept := cands[:0]
+			for _, e := range cands {
+				if e.a.CredentialOwner() != "wb-switch" {
+					kept = append(kept, e)
+				}
+			}
+			cands = kept
+		}
+	}
 	// top5 短名单按权重降序截断（而非 credits 单纯降序）：否则闲置补偿
 	// 根本进不了短名单决策，低 credits 但久置的账号会永远排不进 top5。
 	// maxCredits 统一用**全集口径**（tier 过滤前的全部 healthy 候选）：截断排序与

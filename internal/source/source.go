@@ -68,6 +68,9 @@ type Flat struct {
 	// QoderMachineID Qoder 号的 COSY 签名机器标识（auth.machine-id 原文）。
 	// 与 token 同源同机；换机器重导一次即可，不参与任何跨机推导。
 	QoderMachineID string `json:"qoder_machine_id,omitempty"`
+	// CredentialOwner 这份凭证归谁刷新：f2a = free2api 自己登录/导入，自刷；
+	// wb-switch = 从 wb-switch 账本借来只读使用，永不刷新。空 = 历史文件按既有规则判定。
+	CredentialOwner string `json:"credential_owner,omitempty"`
 }
 
 // Kind 一类「源」（生产者）。Available=false 表示本机没有该工具的数据，
@@ -163,13 +166,13 @@ type portable struct {
 	AccessToken  string `json:"accessToken"`
 	RefreshToken string `json:"refreshToken"`
 	// 公共
-	ExpiresAt    int64  `json:"expiresAt"`
-	Domain       string `json:"domain"`
-	Realm        string `json:"realm"`
-	UID          string `json:"uid"`
-	EnterpriseID string `json:"enterpriseId"`
-	Nickname     string `json:"nickname"`
-	DeviceToken  string `json:"device_token"`
+	ExpiresAt      int64  `json:"expiresAt"`
+	Domain         string `json:"domain"`
+	Realm          string `json:"realm"`
+	UID            string `json:"uid"`
+	EnterpriseID   string `json:"enterpriseId"`
+	Nickname       string `json:"nickname"`
+	DeviceToken    string `json:"device_token"`
 	Producer       string `json:"producer"`
 	UpstreamBase   string `json:"upstream_base"`
 	QoderMachineID string `json:"qoder_machine_id"`
@@ -203,13 +206,13 @@ func normalizeExpiry(v int64) int64 {
 // fromPortable 把宽口结构收敛成 Flat（不做写盘）。accessToken 为空时报错。
 func fromPortable(p portable) (Flat, error) {
 	f := Flat{
-		ExpiresAt:    normalizeExpiry(p.ExpiresAt),
-		Domain:       p.Domain,
-		Realm:        p.Realm,
-		UID:          p.UID,
-		EnterpriseID: p.EnterpriseID,
-		Nickname:     p.Nickname,
-		DeviceToken:  p.DeviceToken,
+		ExpiresAt:      normalizeExpiry(p.ExpiresAt),
+		Domain:         p.Domain,
+		Realm:          p.Realm,
+		UID:            p.UID,
+		EnterpriseID:   p.EnterpriseID,
+		Nickname:       p.Nickname,
+		DeviceToken:    p.DeviceToken,
 		Producer:       p.Producer,
 		UpstreamBase:   p.UpstreamBase,
 		QoderMachineID: p.QoderMachineID,

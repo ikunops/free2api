@@ -79,6 +79,10 @@ type Auth struct {
 	// 全绑在这一串上；随机 UUID 在模型目录端点实测 403 Signature invalid，所以必须
 	// 与登录客户端用同一个值，随凭证一起落盘。
 	qoderMachineID string
+
+	// credentialOwner 凭证归属："f2a" = free2api 自有（可刷新）；"wb-switch" =
+	// 从 wb-switch 只读借来（绝不刷新、不写回）。空 = 历史凭证走原有 owner 判定。
+	credentialOwner string
 }
 
 // producerZCode 静态密钥型生产者的标识（与 source.ProducerZCode / upstream.ProducerZCode
@@ -104,6 +108,20 @@ const producerQoder = "qoder"
 
 // Lock 供同进程内其他包（upstream.RefreshToken）在改写 Auth 字段期间加锁。
 func (a *Auth) Lock() { a.mu.Lock() }
+
+// CredentialOwner 返回凭证归属（"f2a" / "wb-switch" / ""）。
+func (a *Auth) CredentialOwner() string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.credentialOwner
+}
+
+// SetCredentialOwner 设置凭证归属。
+func (a *Auth) SetCredentialOwner(owner string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.credentialOwner = owner
+}
 
 // Unlock 释放 a.Lock 获取的锁。
 func (a *Auth) Unlock() { a.mu.Unlock() }
@@ -424,61 +442,66 @@ func Parse(raw []byte) (*Auth, error) {
 			ZCodeDeviceMID string `json:"zcode_device_mid"`
 			// QoderMachineID 顶层 qoder_machine_id（两形共用）。
 			QoderMachineID string `json:"qoder_machine_id"`
+			// CredentialOwner 顶层 credential_owner（两形共用）。
+			CredentialOwner string `json:"credential_owner"`
 		}
 		if err := json.Unmarshal(raw, &n); err != nil {
 			return nil, fmt.Errorf("storage_parse_error: %w", err)
 		}
 		a = Auth{
-			AccessToken:    n.Auth.AccessToken,
-			RefreshToken:   n.Auth.RefreshToken,
-			ExpiresAt:      n.Auth.ExpiresAt,
-			Domain:         n.Auth.Domain,
-			realm:          n.Auth.Realm,
-			UID:            n.Account.UID,
-			EnterpriseID:   n.Account.EnterpriseID,
-			Nickname:       n.Account.Nickname,
-			DeviceToken:    n.DeviceToken,
-			producer:       n.Producer,
-			upstreamBase:   n.UpstreamBase,
-			zcodeJWT:       n.ZCodeJWT,
-			zcodeDeviceMID: n.ZCodeDeviceMID,
-			qoderMachineID: n.QoderMachineID,
+			AccessToken:     n.Auth.AccessToken,
+			RefreshToken:    n.Auth.RefreshToken,
+			ExpiresAt:       n.Auth.ExpiresAt,
+			Domain:          n.Auth.Domain,
+			realm:           n.Auth.Realm,
+			UID:             n.Account.UID,
+			EnterpriseID:    n.Account.EnterpriseID,
+			Nickname:        n.Account.Nickname,
+			DeviceToken:     n.DeviceToken,
+			producer:        n.Producer,
+			upstreamBase:    n.UpstreamBase,
+			zcodeJWT:        n.ZCodeJWT,
+			zcodeDeviceMID:  n.ZCodeDeviceMID,
+			qoderMachineID:  n.QoderMachineID,
+			credentialOwner: n.CredentialOwner,
 		}
 	} else {
 		var f struct {
-			AccessToken    string `json:"accessToken"`
-			RefreshToken   string `json:"refreshToken"`
-			ExpiresAt      int64  `json:"expiresAt"`
-			Domain         string `json:"domain"`
-			Realm          string `json:"realm"`
-			UID            string `json:"uid"`
-			EnterpriseID   string `json:"enterpriseId"`
-			Nickname       string `json:"nickname"`
-			DeviceToken    string `json:"device_token"`
-			Producer       string `json:"producer"`
-			UpstreamBase   string `json:"upstream_base"`
-			ZCodeJWT       string `json:"zcode_jwt"`
-			ZCodeDeviceMID string `json:"zcode_device_mid"`
-			QoderMachineID string `json:"qoder_machine_id"`
+			AccessToken     string `json:"accessToken"`
+			RefreshToken    string `json:"refreshToken"`
+			ExpiresAt       int64  `json:"expiresAt"`
+			Domain          string `json:"domain"`
+			Realm           string `json:"realm"`
+			UID             string `json:"uid"`
+			EnterpriseID    string `json:"enterpriseId"`
+			Nickname        string `json:"nickname"`
+			DeviceToken     string `json:"device_token"`
+			Producer        string `json:"producer"`
+			UpstreamBase    string `json:"upstream_base"`
+			ZCodeJWT        string `json:"zcode_jwt"`
+			ZCodeDeviceMID  string `json:"zcode_device_mid"`
+			QoderMachineID  string `json:"qoder_machine_id"`
+			CredentialOwner string `json:"credential_owner"`
 		}
 		if err := json.Unmarshal(raw, &f); err != nil {
 			return nil, fmt.Errorf("storage_parse_error: %w", err)
 		}
 		a = Auth{
-			AccessToken:    f.AccessToken,
-			RefreshToken:   f.RefreshToken,
-			ExpiresAt:      f.ExpiresAt,
-			Domain:         f.Domain,
-			realm:          f.Realm,
-			UID:            f.UID,
-			EnterpriseID:   f.EnterpriseID,
-			Nickname:       f.Nickname,
-			DeviceToken:    f.DeviceToken,
-			producer:       f.Producer,
-			upstreamBase:   f.UpstreamBase,
-			zcodeJWT:       f.ZCodeJWT,
-			zcodeDeviceMID: f.ZCodeDeviceMID,
-			qoderMachineID: f.QoderMachineID,
+			AccessToken:     f.AccessToken,
+			RefreshToken:    f.RefreshToken,
+			ExpiresAt:       f.ExpiresAt,
+			Domain:          f.Domain,
+			realm:           f.Realm,
+			UID:             f.UID,
+			EnterpriseID:    f.EnterpriseID,
+			Nickname:        f.Nickname,
+			DeviceToken:     f.DeviceToken,
+			producer:        f.Producer,
+			upstreamBase:    f.UpstreamBase,
+			zcodeJWT:        f.ZCodeJWT,
+			zcodeDeviceMID:  f.ZCodeDeviceMID,
+			qoderMachineID:  f.QoderMachineID,
+			credentialOwner: f.CredentialOwner,
 		}
 	}
 	if strings.TrimSpace(a.AccessToken) == "" {
@@ -534,6 +557,9 @@ func (a *Auth) SaveAtomic() error {
 	}
 	if a.qoderMachineID != "" {
 		doc["qoder_machine_id"] = a.qoderMachineID
+	}
+	if a.credentialOwner != "" {
+		doc["credential_owner"] = a.credentialOwner
 	}
 	raw, err := json.MarshalIndent(doc, "", "  ")
 	if err != nil {

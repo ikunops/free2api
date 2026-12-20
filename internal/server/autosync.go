@@ -70,10 +70,7 @@ type autosyncAccount struct {
 	// needs_relogin=true）：不要拿它去探测/覆盖池里凭证，也不要把它当可用来源。
 	// 但账号仍算「账本管辖」（owner=external）—— 网关也别拿已吊销的 rt 去刷。
 	NeedsRelogin bool
-	// WBSessionState 仅 wb-switch 来源填写：账本 auth_raw.sessionState。
-	// 用来发现「账本令牌已换新，但 auth_raw 里还是旧会话 id」的半更新状态。
-	WBSessionState string
-}
+} // wb-switch 账本只作为只读来源，不写回。
 
 // autosyncState 单个来源的运行态（失败计数 / 是否暂停 / 最近一次成功）。
 type autosyncState struct {
@@ -186,16 +183,7 @@ func (r *autosyncRunner) buildSources() []autosyncSource {
 			r.h.syncWBSwitchReloginMarks(nil, false)
 			return nil, nil
 		}
-		// 号池里若已有比账本更新的可用凭证（例如刚在 F2A 里重新登录），先回写账本：
-		// 否则 wb-switch 会继续拿账本里的旧 refresh_token 去刷，上游会把整个会话族
-		// 一起吊销（12153），新登录的号也会被连带打成 401。
-		if n, werr := r.h.syncNewerPoolCredsToWBLedger(ledger, accs); werr != nil {
-			log.Printf("WARN: [autosync] 回写 wb-switch 账本失败：%v", werr)
-		} else if n > 0 {
-			if fresh, _, ferr := readWBSwitchLedger(ledger); ferr == nil {
-				accs = fresh
-			}
-		}
+		// 不再回写 wb-switch 账本：两边登录态彻底分开，账本只读借用。
 		// 把账本自己的 needs_relogin 同步成号池的 credential_invalid：这些号上游
 		// 已不认，必须退出选号并在管理页显示「登录已失效」，和 wb-switch 对齐。
 		r.h.syncWBSwitchReloginMarks(accs, true)
@@ -306,6 +294,16 @@ func (r *autosyncRunner) syncOne(kind string, a autosyncAccount) {
 	if a.UID == "" || a.AccessToken == "" {
 		return
 	}
+	// F2A 自己登录的号优先：即使 wb-switch 账本里也有同一个 UID，也绝不拿账本的
+	// 副本覆盖 F2A 自己的登录态；两边各自独立登录、各自刷新。
+	if kind == "wb-switch" {
+		if cur := r.h.cfg.Pool.AuthByUID(a.UID); cur != nil && cur.CredentialOwner() == "f2a" {
+			r.mu.Lock()
+			r.skipped++
+			r.mu.Unlock()
+			return
+		}
+	}
 	// 来源自己都标了「登录已失效」（wb-switch needs_relogin=true）：不要探测也不要
 	// 覆盖——探测只会再吃一次 12153/401，拿它覆盖还会把池里还能用的凭证换掉。
 	if a.NeedsRelogin {
@@ -333,6 +331,14 @@ func (r *autosyncRunner) syncOne(kind string, a autosyncAccount) {
 	if cur != nil {
 		curTok := cur.AccessTokenValue()
 		if curTok == a.AccessToken {
+			// wb-switch 来源：老凭证文件可能没有 credential_owner 标记。令牌与账本
+			// 一致说明它就是账本同步来的借用凭证，补写标记为只读借用，避免被当成
+			// F2A 自有号去刷新。
+			if kind == "wb-switch" && cur.CredentialOwner() != "wb-switch" {
+				if err := r.writeAuthFile(kind, a); err != nil {
+					log.Printf("WARN: [autosync] 标记 wb-switch 借用凭证失败 %s：%v", labelOf(a), err)
+				}
+			}
 			return // 令牌一致，无需动作
 		}
 		// 令牌不同：只有当本地令牌的过期时间严格更晚时才考虑覆盖。
@@ -378,7 +384,7 @@ func (r *autosyncRunner) syncOne(kind string, a autosyncAccount) {
 		return
 	}
 
-	if err := r.writeAuthFile(a); err != nil {
+	if err := r.writeAuthFile(kind, a); err != nil {
 		log.Printf("WARN: [autosync] 写入 %s 失败：%v", labelOf(a), err)
 		return
 	}
@@ -449,7 +455,8 @@ func (r *autosyncRunner) probeChat(a *auth.Auth) bool {
 }
 
 // writeAuthFile 把账号写成 auths/ 下的凭证文件（扁平形，与导入同构）。
-func (r *autosyncRunner) writeAuthFile(a autosyncAccount) error {
+// wb-switch 来源写 credential_owner="wb-switch"（只读借用，永不刷新）；其它来源留空。
+func (r *autosyncRunner) writeAuthFile(kind string, a autosyncAccount) error {
 	dir := r.h.cfg.AuthDir
 	if dir == "" {
 		dir = "./auths"
@@ -462,6 +469,9 @@ func (r *autosyncRunner) writeAuthFile(a autosyncAccount) error {
 		ExpiresAt: a.ExpiresAt, Domain: a.Domain, Realm: a.Realm,
 		UID: a.UID, Nickname: a.Nickname, Producer: a.Producer,
 		UpstreamBase: a.UpstreamBase,
+	}
+	if kind == "wb-switch" {
+		flat.CredentialOwner = "wb-switch"
 	}
 	if flat.UpstreamBase == "" && a.Producer == source.ProducerOpenCode {
 		flat.UpstreamBase = a.Domain
@@ -522,6 +532,10 @@ func (h *Handler) syncWBSwitchReloginMarks(accs []autosyncAccount, active bool) 
 	if active {
 		for _, a := range accs {
 			if a.UID == "" || !a.NeedsRelogin {
+				continue
+			}
+			// F2A 自己登录的号归 F2A 管，wb-switch 账本的失效标记只管借用的副本。
+			if cur := h.cfg.Pool.AuthByUID(a.UID); cur != nil && cur.CredentialOwner() == "f2a" {
 				continue
 			}
 			if h.poolCredentialSupersedesWBLedger(a) {
@@ -589,9 +603,6 @@ func readWBSwitchLedger(path string) (out []autosyncAccount, modTime time.Time, 
 		RefreshToken string `json:"refresh_token"`
 		ExpiresAt    any    `json:"expiresAt"`
 		NeedsRelogin bool   `json:"needs_relogin"`
-		AuthRaw      struct {
-			SessionState string `json:"sessionState"`
-		} `json:"auth_raw"`
 	}
 	// 账本顶层有两种形态：数组（新版）与 {"0":{...},"1":{...}}（旧版）。
 	// 两种都要支持——只认一种会在切换版本后静默读不到账号（实测踩过）。
@@ -622,7 +633,7 @@ func readWBSwitchLedger(path string) (out []autosyncAccount, modTime time.Time, 
 			UID: v.UID, Nickname: v.Nickname, Domain: v.Domain, Realm: realm,
 			AccessToken: v.AccessToken, RefreshToken: v.RefreshToken,
 			ExpiresAt: epochSeconds(v.ExpiresAt), Producer: "workbuddy",
-			NeedsRelogin: v.NeedsRelogin, WBSessionState: v.AuthRaw.SessionState,
+			NeedsRelogin: v.NeedsRelogin,
 		})
 	}
 	return out, modTime, nil

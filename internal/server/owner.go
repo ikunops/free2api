@@ -231,8 +231,20 @@ func isWorkbuddyProducer(p string) bool {
 	return p == "" || p == "workbuddy"
 }
 
-// refreshOwnerOf 返回账号的刷新所有权（非 WorkBuddy 账号恒 free：wb-switch 管不到它们）。
+// refreshOwnerOf 返回账号的刷新所有权。
+// 规则：F2A 自己登录的号（credential_owner=f2a）永远归 F2A 自己刷新；wb-switch
+// 账本借来的号（credential_owner=wb-switch）永远不刷，由 wb-switch 自己负责。
 func (h *Handler) refreshOwnerOf(uid string) refreshOwner {
+	if h.cfg.Pool != nil {
+		if a := h.cfg.Pool.AuthByUID(uid); a != nil {
+			switch a.CredentialOwner() {
+			case "f2a":
+				return ownerFree
+			case "wb-switch":
+				return ownerExternal
+			}
+		}
+	}
 	if h.owner == nil {
 		return ownerFree
 	}

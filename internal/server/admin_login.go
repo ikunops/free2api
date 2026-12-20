@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"log"
 	"net/http"
 	"net/http/cookiejar"
 	"os"
@@ -341,6 +340,8 @@ func (h *Handler) adminLoginPoll(w http.ResponseWriter, r *http.Request) {
 			EnterpriseID: acct.EnterpriseID,
 			Nickname:     acct.Nickname,
 			Producer:     "workbuddy",
+			// 在 free2api 里登录的号归 F2A 自己所有：只由 F2A 刷新，不再回写 wb-switch 账本。
+			CredentialOwner: "f2a",
 		},
 		Note: sess.Note,
 	}
@@ -361,15 +362,6 @@ func (h *Handler) adminLoginPoll(w http.ResponseWriter, r *http.Request) {
 		sess.Err = "写凭证文件失败：" + err.Error()
 		writeJSON(w, http.StatusOK, map[string]any{"status": "error", "error": sess.Err})
 		return
-	}
-	// 同步回 wb-switch 账本：同一账号两边各持一把 refresh_token 会互相吊销（12153）。
-	// 回写失败不阻断登录（凭证文件已落盘），下一轮 autosync 还会再兜底回写。
-	if err := h.syncLoginCredentialToWBLedger(acct.UID, acct.Nickname, wbLedgerCredential{
-		AccessToken: tok.AccessToken, RefreshToken: tok.RefreshToken, Domain: tok.Domain,
-		ExpiresAt: expiresAt, ExpiresIn: tok.ExpiresIn, RefreshExpiresIn: tok.RefreshExpiresIn,
-		TokenType: tok.TokenType, Scope: tok.Scope,
-	}); err != nil {
-		log.Printf("WARN: [login] 登录成功但回写 wb-switch 账本失败（autosync 会继续重试）：%v", err)
 	}
 	// 让号池立刻认到这个号（热加载，与 /admin/sources/import 同口径）
 	h.cfg.Pool.RescanAuthDir(dir)
