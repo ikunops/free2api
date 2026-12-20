@@ -183,6 +183,16 @@ func (r *autosyncRunner) buildSources() []autosyncSource {
 			r.h.syncWBSwitchReloginMarks(nil, false)
 			return nil, nil
 		}
+		// 号池里若已有比账本更新的可用凭证（例如刚在 F2A 里重新登录），先回写账本：
+		// 否则 wb-switch 会继续拿账本里的旧 refresh_token 去刷，上游会把整个会话族
+		// 一起吊销（12153），新登录的号也会被连带打成 401。
+		if n, werr := r.h.syncNewerPoolCredsToWBLedger(ledger, accs); werr != nil {
+			log.Printf("WARN: [autosync] 回写 wb-switch 账本失败：%v", werr)
+		} else if n > 0 {
+			if fresh, _, ferr := readWBSwitchLedger(ledger); ferr == nil {
+				accs = fresh
+			}
+		}
 		// 把账本自己的 needs_relogin 同步成号池的 credential_invalid：这些号上游
 		// 已不认，必须退出选号并在管理页显示「登录已失效」，和 wb-switch 对齐。
 		r.h.syncWBSwitchReloginMarks(accs, true)

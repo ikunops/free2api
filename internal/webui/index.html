@@ -2866,13 +2866,16 @@ async function beginLogin(){
   drawDialog(); focusDialog();
   announce("正在向授权服务要登录链接");
   try {
-    var r = await api("/admin/login/start", { method: "POST", body: { realm: L.realm, note: L.note, overwrite: L.mode === "relogin", open: true } });
+    var r = await api("/admin/login/start", { method: "POST", body: { realm: L.realm, note: L.note, overwrite: L.mode === "relogin", open: false } });
     if (seq !== L.seq) return;       // 用户中途关了对话框又重开：这次的结果作废
     L.id = r.id; L.url = r.url; L.realm = r.realm || L.realm;
     L.total = r.expires_in || 600; L.left = L.total;
-    L.openError = r.open_error || ""; L.busy = false; L.opened = !L.openError;
+    L.openError = r.open_error || ""; L.busy = false;
+    // 不自动弹系统浏览器：由用户点弹窗里的「在浏览器里打开授权页」再走 /admin/login/open。
+    // （之前这里传 open:true，后端一收到就立刻 rundll32 拉浏览器，弹窗形同虚设。）
+    L.opened = false;
     startWait(); drawDialog(); focusDialog();
-    announce(L.openError ? "授权链接已生成，但系统浏览器没打开：请复制链接到浏览器" : "授权链接已生成，等你在浏览器里登录");
+    announce("授权链接已生成，点击「在浏览器里打开授权页」继续登录");
   } catch (e){
     if (seq !== L.seq) return;
     L.busy = false; L.err = "upstream"; L.errMsg = (e && e.message) || "";
