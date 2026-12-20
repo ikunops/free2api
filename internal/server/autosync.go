@@ -70,6 +70,9 @@ type autosyncAccount struct {
 	// needs_relogin=true）：不要拿它去探测/覆盖池里凭证，也不要把它当可用来源。
 	// 但账号仍算「账本管辖」（owner=external）—— 网关也别拿已吊销的 rt 去刷。
 	NeedsRelogin bool
+	// WBSessionState 仅 wb-switch 来源填写：账本 auth_raw.sessionState。
+	// 用来发现「账本令牌已换新，但 auth_raw 里还是旧会话 id」的半更新状态。
+	WBSessionState string
 }
 
 // autosyncState 单个来源的运行态（失败计数 / 是否暂停 / 最近一次成功）。
@@ -586,6 +589,9 @@ func readWBSwitchLedger(path string) (out []autosyncAccount, modTime time.Time, 
 		RefreshToken string `json:"refresh_token"`
 		ExpiresAt    any    `json:"expiresAt"`
 		NeedsRelogin bool   `json:"needs_relogin"`
+		AuthRaw      struct {
+			SessionState string `json:"sessionState"`
+		} `json:"auth_raw"`
 	}
 	// 账本顶层有两种形态：数组（新版）与 {"0":{...},"1":{...}}（旧版）。
 	// 两种都要支持——只认一种会在切换版本后静默读不到账号（实测踩过）。
@@ -616,7 +622,7 @@ func readWBSwitchLedger(path string) (out []autosyncAccount, modTime time.Time, 
 			UID: v.UID, Nickname: v.Nickname, Domain: v.Domain, Realm: realm,
 			AccessToken: v.AccessToken, RefreshToken: v.RefreshToken,
 			ExpiresAt: epochSeconds(v.ExpiresAt), Producer: "workbuddy",
-			NeedsRelogin: v.NeedsRelogin,
+			NeedsRelogin: v.NeedsRelogin, WBSessionState: v.AuthRaw.SessionState,
 		})
 	}
 	return out, modTime, nil

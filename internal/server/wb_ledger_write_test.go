@@ -1,6 +1,7 @@
 package server
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -8,6 +9,11 @@ import (
 
 	"free2api/internal/auth"
 )
+
+func fakeJWTWithSID(sid string) string {
+	payload := base64.RawURLEncoding.EncodeToString([]byte(`{"sid":"` + sid + `","session_state":"` + sid + `"}`))
+	return "eyJhbGciOiJub25lIn0." + payload + ".sig"
+}
 
 func TestUpdateWBSwitchLedgerArrayClearsReloginAndPreservesFields(t *testing.T) {
 	dir := t.TempDir()
@@ -147,5 +153,45 @@ func TestSyncNewerPoolCredsToWBLedgerSkipsInvalid(t *testing.T) {
 	// 第二轮已一致，不应重复写
 	if n2, err := h.syncNewerPoolCredsToWBLedger(p, accs); err != nil || n2 != 0 {
 		t.Fatalf("second sync = (%d,%v), want (0,nil)", n2, err)
+	}
+}
+
+func TestWBSessionStateRepairAndLoginForceOverwrite(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "accounts.json")
+	tok := fakeJWTWithSID("new-sid-1")
+	seed := `[{"uid":"u1","access_token":"` + tok + `","refresh_token":"rt1","expiresAt":2000000600000,"needs_relogin":false,"auth_raw":{"accessToken":"` + tok + `","refreshToken":"rt1","sessionState":"old-sid-1"}}]`
+	if err := os.WriteFile(p, []byte(seed), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pool := testPoolWith(&auth.Auth{UID: "u1", Domain: "www.codebuddy.cn", AccessToken: tok, RefreshToken: "rt1", ExpiresAt: 2000000600})
+	h := NewHandler(Config{Pool: pool, WBLedgerPath: p})
+	// 同令牌、同过期时间，仅 auth_raw.sessionState 还是旧会话 → autosync 必须修复
+	accs := []autosyncAccount{{UID: "u1", AccessToken: tok, ExpiresAt: 2000000600, WBSessionState: "old-sid-1"}}
+	n, err := h.syncNewerPoolCredsToWBLedger(p, accs)
+	if err != nil || n != 1 {
+		t.Fatalf("sessionState repair = (%d,%v), want (1,nil)", n, err)
+	}
+	gotNew, _, err := readWBSwitchLedger(p)
+	if err != nil || len(gotNew) != 1 || gotNew[0].WBSessionState != "new-sid-1" {
+		t.Fatalf("sessionState not repaired: %+v err=%v", gotNew, err)
+	}
+
+	// 登录回写必须强制覆盖：即使旧账本条目的 expiry 异常地更晚，也不能拒绝新登录会话
+	newTok := fakeJWTWithSID("fresh-sid-2")
+	if err := os.WriteFile(p, []byte(`[{"uid":"u1","access_token":"`+tok+`","refresh_token":"rt1","expiresAt":2100000000000,"needs_relogin":true,"needs_relogin_reason":"old","auth_raw":{"sessionState":"old-sid-1"}}]`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.syncLoginCredentialToWBLedger("u1", "u-one", wbLedgerCredential{
+		AccessToken: newTok, RefreshToken: "rt2", Domain: "www.codebuddy.cn", ExpiresAt: 2000000600,
+	}); err != nil {
+		t.Fatalf("login force writeback failed: %v", err)
+	}
+	got, _, err := readWBSwitchLedger(p)
+	if err != nil || len(got) != 1 {
+		t.Fatalf("read ledger after force write: %+v err=%v", got, err)
+	}
+	if got[0].AccessToken != newTok || got[0].NeedsRelogin || got[0].WBSessionState != "fresh-sid-2" {
+		t.Fatalf("force writeback not applied: %+v", got[0])
 	}
 }
