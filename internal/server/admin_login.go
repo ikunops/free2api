@@ -50,6 +50,11 @@ type loginSession struct {
 	Done      bool
 	Err       string
 	Account   map[string]any
+	// 显式接管（owner=f2a_pending → 新会话 → owner=f2a）。TakeoverUID 为空表示普通登录。
+	TakeoverUID   string
+	TakeoverEpoch int64
+	PrevRecord    *ownershipRecord
+	TokenIssued   bool
 	// client 会话级 HTTP 客户端（带 cookie jar）：与 cmd/login 一致，state/token/account
 	// 三次调用必须共享同一套 cookie，否则上游可能认不出是同一个授权会话。
 	client *http.Client
@@ -180,6 +185,8 @@ func (h *Handler) adminLoginStart(w http.ResponseWriter, r *http.Request) {
 		Note      string `json:"note"`
 		Overwrite bool   `json:"overwrite"`
 		Open      bool   `json:"open"`
+		Takeover  bool   `json:"takeover"`
+		UID       string `json:"uid"`
 	}
 	_ = json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&in)
 	realm := strings.TrimSpace(in.Realm)
@@ -190,11 +197,38 @@ func (h *Handler) adminLoginStart(w http.ResponseWriter, r *http.Request) {
 		writeOpenAIError(w, http.StatusBadRequest, "invalid_request", "realm 只能是 cn 或 global")
 		return
 	}
+	// 普通登录：活跃 wb-switch 账本期间拒绝，避免形成第二份 refresh token。
+	// 显式接管（takeover=true + uid）：先在共享控制面写 owner=f2a_pending / epoch++，
+	// 让 wbsplus 立即停刷；再走浏览器登录获取全新会话，成功后 owner=f2a。
+	takeoverUID := strings.TrimSpace(in.UID)
+	if in.Takeover && takeoverUID == "" {
+		writeOpenAIError(w, http.StatusBadRequest, "uid_required", "显式接管必须指定要接管的账号 uid")
+		return
+	}
+	if !in.Takeover && h.owner != nil && h.owner.hasActiveLedger() {
+		writeOpenAIErrorHint(w, http.StatusConflict, "wb_ledger_active",
+			"检测到活跃的 WB-Switch-Plus 账本，普通登录已拒绝以避免产生双 Writer",
+			"如确认要改由 free2api 刷新，请对该账号发起「在 F2A 登录并接管」(takeover=true)，旧 Writer 会立即停刷。")
+		return
+	}
+	var takeEpoch int64
+	var prevRec *ownershipRecord
+	if in.Takeover && takeoverUID != "" && h.ownership != nil {
+		var terr error
+		takeEpoch, prevRec, terr = h.ownership.BeginTakeover(takeoverUID)
+		if terr != nil {
+			writeOpenAIError(w, http.StatusInternalServerError, "takeover_failed", "写入接管状态失败："+terr.Error())
+			return
+		}
+	}
 	base, origin := loginRealmBase(realm)
 
 	client := newLoginHTTPClient()
 	raw, _, err := loginDoJSON(client, http.MethodPost, base+"/v2/plugin/auth/state?platform=CLI", origin, nil, bytes.NewReader([]byte("{}")))
 	if err != nil {
+		if in.Takeover && takeoverUID != "" && h.ownership != nil {
+			_ = h.ownership.CancelTakeover(takeoverUID, takeEpoch, prevRec)
+		}
 		writeOpenAIError(w, http.StatusBadGateway, "upstream_unavailable", "向授权服务要 state 失败："+err.Error())
 		return
 	}
@@ -212,7 +246,7 @@ func (h *Handler) adminLoginStart(w http.ResponseWriter, r *http.Request) {
 	sess := &loginSession{
 		ID: newLoginID(), Realm: realm, State: st.State, AuthURL: st.AuthURL,
 		Note: strings.TrimSpace(in.Note), Overwrite: in.Overwrite, Created: time.Now(),
-		client: client,
+		client: client, TakeoverUID: takeoverUID, TakeoverEpoch: takeEpoch, PrevRecord: prevRec,
 	}
 	loginSessions.put(sess)
 
@@ -301,6 +335,8 @@ func (h *Handler) adminLoginPoll(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"status": "pending"})
 		return
 	}
+	// 从这一刻起上游已经签发了新会话，取消接管不再回退旧 Writer（旧会话可能已失效）。
+	sess.TokenIssued = true
 
 	// 拿 uid / nickname（loginDoJSON 已解包 data，acctRaw 直接是 {uid,enterpriseId,nickname...}）
 	var acct struct {
@@ -322,10 +358,47 @@ func (h *Handler) adminLoginPoll(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"status": "error", "error": sess.Err})
 		return
 	}
+	// 账号级单写者归属：接管必须登对账号；普通登录遇到已有 Writer/活跃账本时拒绝。
+	epoch := int64(0)
+	if sess.TakeoverUID != "" {
+		if acct.UID != sess.TakeoverUID {
+			sess.Err = "登录的账号与要接管的 UID 不一致：浏览器登录的是 " + acct.UID
+			writeJSON(w, http.StatusOK, map[string]any{"status": "error", "error": sess.Err})
+			return
+		}
+		epoch = sess.TakeoverEpoch
+	} else {
+		if h.owner != nil && h.owner.ledgerBlocksUID(acct.UID) {
+			sess.Err = "该账号由 WB-Switch-Plus 活跃账本管理；请使用「在 F2A 登录并接管」(takeover=true, uid=该账号) 获取全新会话"
+			writeJSON(w, http.StatusOK, map[string]any{"status": "error", "error": sess.Err})
+			return
+		}
+		if h.ownership != nil {
+			var cerr error
+			epoch, cerr = h.ownership.ClaimFreshLogin(acct.UID, tok.AccessToken, tok.RefreshToken,
+				time.Now().Add(time.Duration(tok.ExpiresIn)*time.Second).Unix())
+			if cerr != nil {
+				sess.Err = "该账号已有其他 Writer，不能普通登录；请显式接管：" + cerr.Error()
+				writeJSON(w, http.StatusOK, map[string]any{"status": "error", "error": sess.Err})
+				return
+			}
+		}
+	}
+	expiresAt := time.Now().Add(time.Duration(tok.ExpiresIn) * time.Second).Unix()
+	if sess.TakeoverUID != "" && h.ownership != nil {
+		if err := h.ownership.CompleteTakeover(acct.UID, epoch, tok.AccessToken, tok.RefreshToken, expiresAt); err != nil {
+			sess.Err = "完成接管失败：" + err.Error()
+			writeJSON(w, http.StatusOK, map[string]any{"status": "error", "error": sess.Err})
+			return
+		}
+	}
 
 	// 写凭证文件（与导入同构：扁平形，LoadDir 能直接读）
-	expiresAt := time.Now().Add(time.Duration(tok.ExpiresIn) * time.Second).Unix()
 	realm := auth.ResolveRealm(sess.Realm, tok.Domain)
+	instID := ""
+	if h.ownership != nil {
+		instID = h.ownership.InstanceID()
+	}
 	file := struct {
 		source.Flat
 		Note string `json:"note,omitempty"`
@@ -340,8 +413,10 @@ func (h *Handler) adminLoginPoll(w http.ResponseWriter, r *http.Request) {
 			EnterpriseID: acct.EnterpriseID,
 			Nickname:     acct.Nickname,
 			Producer:     "workbuddy",
-			// 在 free2api 里登录的号归 F2A 自己所有：只由 F2A 刷新，不再回写 wb-switch 账本。
+			// 本机登录/显式接管写入本机实例 ID 与 epoch；拷到其它机器 instance 不匹配即只读。
 			CredentialOwner: "f2a",
+			WriterInstance:  instID,
+			OwnershipEpoch:  epoch,
 		},
 		Note: sess.Note,
 	}
@@ -375,6 +450,16 @@ func (h *Handler) adminLoginCancel(w http.ResponseWriter, r *http.Request) {
 	id := strings.TrimSpace(r.URL.Query().Get("id"))
 	if id == "" {
 		id = strings.TrimSpace(r.URL.Query().Get("id"))
+	}
+	// 仅在浏览器提交登录前允许安全取消：恢复接管前归属；已签发新 token 后只能继续完成。
+	sess := loginSessions.get(id)
+	if sess != nil && sess.TakeoverUID != "" && h.ownership != nil {
+		if sess.TokenIssued {
+			writeOpenAIError(w, http.StatusConflict, "takeover_in_progress",
+				"浏览器已经提交登录并签发新会话，不能回退旧 Writer；请继续轮询完成接管")
+			return
+		}
+		_ = h.ownership.CancelTakeover(sess.TakeoverUID, sess.TakeoverEpoch, sess.PrevRecord)
 	}
 	loginSessions.del(id)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})

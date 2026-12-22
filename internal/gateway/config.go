@@ -46,6 +46,8 @@ type Config struct {
 	Source struct {
 		// WBLedgerPath WorkBuddy Switch 账本路径；空 = ~/.wb-switch/accounts.json。
 		WBLedgerPath string `json:"wb_ledger_path"`
+		// OwnershipFile F2A 与 wbsplus 共享的账号级单写者控制面；空 = 与账本同目录 ownership.json。
+		OwnershipFile string `json:"ownership_file"`
 		// WBLedgerStaleAfter 账本超过多久没更新就视为 wb-switch 已不再使用，网关自动
 		// 接管 WorkBuddy 账号的刷新（不需要用户手动删 ~/.wb-switch 或改 refresh_disabled）。
 		// 格式同 time.ParseDuration（默认 "168h" = 7 天；"0" 关闭陈旧接管）。

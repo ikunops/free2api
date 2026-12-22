@@ -31,7 +31,16 @@ func wbLedgerPath() string {
 	if err != nil {
 		return ""
 	}
-	return filepath.Join(home, ".wb-switch", "accounts.json")
+	// 新版 wbs-plus 账本在 ~/.wb-switch-plus/accounts.json；旧 ~/.wb-switch 仅作兼容回退。
+	plus := filepath.Join(home, ".wb-switch-plus", "accounts.json")
+	if _, err := os.Stat(plus); err == nil {
+		return plus
+	}
+	legacy := filepath.Join(home, ".wb-switch", "accounts.json")
+	if _, err := os.Stat(legacy); err == nil {
+		return legacy
+	}
+	return plus
 }
 
 // wbSwitchOwnedUIDs 返回「归 wb-switch 刷新」的 uid 集合。

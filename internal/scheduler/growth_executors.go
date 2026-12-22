@@ -258,7 +258,7 @@ func (s *Scheduler) runGrowthExecutorsLocked(ctx context.Context, onlyUID, onlyT
 		if ctx.Err() != nil {
 			return reported, errs
 		}
-		if st.Disabled {
+		if st.Disabled || st.CredentialInvalid {
 			continue
 		}
 		if strings.TrimSpace(st.Producer) != "" && st.Producer != "workbuddy" {
@@ -269,6 +269,10 @@ func (s *Scheduler) runGrowthExecutorsLocked(ctx context.Context, onlyUID, onlyT
 		}
 		a := s.cfg.Pool.AuthByUID(st.UID)
 		if a == nil || a.IsGlobal() {
+			continue
+		}
+		if !s.ensureTaskToken(st, a) {
+			appendErr("%s: 凭证临近过期且刷新失败，跳过本轮任务", st.Nickname)
 			continue
 		}
 		for _, platform := range []upstream.GrowthTaskPlatform{upstream.GrowthPlatformDefault, upstream.GrowthPlatformMiniprogram} {

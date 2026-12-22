@@ -67,23 +67,30 @@ func (s *Scheduler) RunTravelNow() {
 }
 
 // runTravel 旅行巡检遍历，随 ctx 取消立即退出。
-// 禁用账号跳过；401/查询失败只跳过该账号本轮（不强刷 token，交 22:00 keepalive）；
-// 账号间限速 travelAccountDelay（sleepCtx：取消时立即放弃后续账号）。
+// 禁用/凭证失效账号跳过；自有账号 token 临近过期时先正规补票一次，
+// 活跃账本借用账号永不刷新（等 autosync 同步）；401/查询失败只跳过该账号本轮
+// （不强刷 token，交 keepalive）；账号间限速 travelAccountDelay。
 func (s *Scheduler) runTravel(ctx context.Context) {
 	first := true
 	for _, st := range s.cfg.Pool.List() {
-		if st.Disabled {
+		if st.Disabled || st.CredentialInvalid {
 			continue
 		}
 		a := s.cfg.Pool.AuthByUID(st.UID)
 		if a == nil || a.RefreshTokenValue() == "" {
 			continue
 		}
+		if a.IsBorrowed() {
+			continue // 借用凭证只做代理消费，不主动发起猫猫旅行等业务请求
+		}
 		if !isWorkBuddyAccount(a) {
 			continue // 猫猫旅行是 WorkBuddy 体系福利：非 WorkBuddy 号不发起 buddy-info 等调用
 		}
 		if a.IsGlobal() {
 			continue // D4 门控：global 无猫猫旅行体系，不发起任何上游调用
+		}
+		if !s.ensureTaskToken(st, a) {
+			continue
 		}
 		if !first {
 			if !sleepCtx(ctx, travelAccountDelay) {

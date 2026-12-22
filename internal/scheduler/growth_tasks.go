@@ -21,15 +21,19 @@ import (
 )
 
 var (
-	errGrowthAccountNotFound = errors.New("成长任务账号不存在")
-	errGrowthAccountDisabled = errors.New("成长任务账号已停用")
-	errGrowthAccountGlobal   = errors.New("国际版账号不参与成长任务")
+	errGrowthAccountNotFound          = errors.New("成长任务账号不存在")
+	errGrowthAccountDisabled          = errors.New("成长任务账号已停用")
+	errGrowthAccountGlobal            = errors.New("国际版账号不参与成长任务")
+	errGrowthAccountCredentialInvalid = errors.New("成长任务账号凭证已失效，请重新登录")
 )
 
 // IsGrowthAccountNotFound / Disabled / Global 供 server 映射成稳定的 HTTP 语义。
 func IsGrowthAccountNotFound(err error) bool { return errors.Is(err, errGrowthAccountNotFound) }
 func IsGrowthAccountDisabled(err error) bool { return errors.Is(err, errGrowthAccountDisabled) }
 func IsGrowthAccountGlobal(err error) bool   { return errors.Is(err, errGrowthAccountGlobal) }
+func IsGrowthAccountCredentialInvalid(err error) bool {
+	return errors.Is(err, errGrowthAccountCredentialInvalid)
+}
 
 // GrowthTaskStatus 单账号任务扫描结果。
 type GrowthTaskStatus struct {
@@ -137,7 +141,7 @@ func (s *Scheduler) scanGrowthTasksLocked(ctx context.Context) GrowthScanResult 
 			res.Error = ctx.Err().Error()
 			break
 		}
-		if st.Disabled {
+		if st.Disabled || st.CredentialInvalid {
 			continue
 		}
 		if strings.TrimSpace(st.Producer) != "" && st.Producer != "workbuddy" {
@@ -150,6 +154,9 @@ func (s *Scheduler) scanGrowthTasksLocked(ctx context.Context) GrowthScanResult 
 		if a.IsGlobal() {
 			continue
 		}
+		// 自有号 token 临近过期先补票；活跃账本借用号 ensureTaskToken 内按
+		// shouldRefresh=false 自动跳过，绝不抢刷。
+		_ = s.ensureTaskToken(st, a)
 		for _, platform := range []upstream.GrowthTaskPlatform{upstream.GrowthPlatformDefault, upstream.GrowthPlatformMiniprogram} {
 			row := GrowthTaskStatus{
 				UID: st.UID, Nickname: st.Nickname, Realm: a.Realm(), Platform: platformLabel(platform), ScannedAt: time.Now(),
@@ -377,6 +384,9 @@ func (s *Scheduler) growthAccountLocked(uid string) (pool.Status, *auth.Auth, er
 		}
 		if st.Disabled {
 			return st, nil, errGrowthAccountDisabled
+		}
+		if st.CredentialInvalid {
+			return st, nil, errGrowthAccountCredentialInvalid
 		}
 		if strings.TrimSpace(st.Producer) != "" && st.Producer != "workbuddy" {
 			return st, nil, errGrowthAccountNotFound

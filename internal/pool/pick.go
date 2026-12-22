@@ -84,7 +84,7 @@ func (p *Pool) pick(tried map[string]bool, reqModel, realm, producer string, fre
 	if len(cands) > 1 {
 		hasOwned := false
 		for _, e := range cands {
-			if e.a.CredentialOwner() != "wb-switch" {
+			if !e.a.IsBorrowed() {
 				hasOwned = true
 				break
 			}
@@ -92,7 +92,7 @@ func (p *Pool) pick(tried map[string]bool, reqModel, realm, producer string, fre
 		if hasOwned {
 			kept := cands[:0]
 			for _, e := range cands {
-				if e.a.CredentialOwner() != "wb-switch" {
+				if !e.a.IsBorrowed() {
 					kept = append(kept, e)
 				}
 			}

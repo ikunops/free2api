@@ -15,15 +15,17 @@ package server
 //   - zcode-app：ZCode 应用登录态（internal/source/zcode_app.go）
 //   - qoder-app：Qoder 应用登录态（internal/source/qoder.go）
 //
-// 写回策略（用户选定）：令牌更新就覆盖，但**覆盖前先验证新令牌能用**——否则一个已失效的
-// 本地令牌会把池里正在用的好令牌换掉（2026-12-07 027wuhan_do 就差点这样：wb-switch 里
-// 的旧令牌一直 401，而网关里的还能用）。
+// 写回策略（单写者 + 只读借用）：外部来源是凭证权威。来源未标 needs_relogin 且令牌变化时
+// 直接原子覆盖本地副本，绝不在同步阶段调用业务接口做主动探测（探测本身就是一次真实请求，
+// 会被上游按「未授权渠道」风控并可能吊销会话）。
+// 来源明确标 needs_relogin=true 时只标记本地失效，不探测、不拷贝、不刷新。
+// 令牌是否真好用由真实推理流量验证：401 才由网关自己的失败路径标记 credential_invalid；
+// 外部换了新令牌后网关自动解封。
 //
 // 失败处理：某来源连续 failLimit 次读失败（文件被占用 / 格式变化）就暂停该来源，避免
 // 每轮都刷日志；人工触发或进程重启后重新计数。
 
 import (
-	"context"
 	"encoding/json"
 	"log"
 	"os"
@@ -32,15 +34,14 @@ import (
 	"sync"
 	"time"
 
-	"free2api/internal/auth"
 	"free2api/internal/source"
-	"free2api/internal/upstream"
 )
 
 const (
-	// autosyncInterval 默认轮询周期（用户选定 30s）：登录后最多半分钟生效。
-	// 读本地文件开销很小，但每个来源都要做一次解密，30s 是延迟与开销的折中。
-	autosyncInterval = 30 * time.Second
+	// autosyncInterval 默认轮询周期：5 分钟。外部软件保活/刷新是低频动作，令牌有效期约
+	// 28 天，30s 轮询过于频繁且每轮都要解密各来源。5m 仍小于临期窗口 10m，
+	// 保证令牌真正过期前至少来得及同步一次外部新令牌。
+	autosyncInterval = 5 * time.Minute
 	// autosyncFailLimit 单个来源连续读失败多少次后暂停（用户选定 3）。
 	autosyncFailLimit = 3
 )
@@ -93,9 +94,36 @@ type autosyncRunner struct {
 	// stats 供 /admin/autosync 回显（累计写入/跳过数）。
 	written int
 	skipped int
+	// reloginRejected uid → 验证失败过的 wb-switch 令牌（needs_relogin 账号专用）。
+	// 同一把令牌只探测一次，避免每 5m 对已失效令牌重复打上游；令牌一变（重新登录）
+	// 自然不再命中，会重新验证一次。
+	reloginRejected map[string]string
 }
 
-// newAutosyncRunner 构造同步器。interval<=0 用默认 30s。
+// wbMarkTokenVerified 记录某把 wb-switch 账本令牌经 F2A 实测可用。
+func (h *Handler) wbMarkTokenVerified(uid, tok string) {
+	if uid == "" || tok == "" {
+		return
+	}
+	h.wbOKMu.Lock()
+	defer h.wbOKMu.Unlock()
+	if h.wbOKToken == nil {
+		h.wbOKToken = map[string]string{}
+	}
+	h.wbOKToken[uid] = tok
+}
+
+// wbTokenVerifiedOK 报告的这把 wb-switch 账本令牌是否已实测可用。
+func (h *Handler) wbTokenVerifiedOK(uid, tok string) bool {
+	if uid == "" || tok == "" {
+		return false
+	}
+	h.wbOKMu.Lock()
+	defer h.wbOKMu.Unlock()
+	return h.wbOKToken[uid] == tok
+}
+
+// newAutosyncRunner 构造同步器。interval<=0 用默认 5m。
 func newAutosyncRunner(h *Handler, interval time.Duration) *autosyncRunner {
 	if interval <= 0 {
 		interval = autosyncInterval
@@ -144,6 +172,30 @@ func (r *autosyncRunner) Close() {
 func (r *autosyncRunner) buildSources() []autosyncSource {
 	var out []autosyncSource
 
+	// wb-switch 放最前：活跃账本是 WorkBuddy 凭据的唯一权威；同一轮里先让账本
+	// 同步/覆盖，再让 workbuddy-desktop 处理账本未管辖的账号，避免桌面端快照
+	// 先把账本刚刷新的借用凭证覆盖成无 owner 的副本。
+	// 账本不存在 / 久未更新（wb-switch 已不用）都按「空来源」处理：不报错、不刷 WARN、
+	// 不拿陈旧令牌覆盖池里被网关刷新过的凭证——有没有 wb-switch 都要能正常跑。
+	ledger := r.h.wbLedgerPath()
+	out = append(out, autosyncSource{kind: "wb-switch", read: func() ([]autosyncAccount, error) {
+		accs, mod, err := readWBSwitchLedger(ledger)
+		if err != nil {
+			return nil, err
+		}
+		if mod.IsZero() || r.h.wbLedgerStale(mod) {
+			// 账本缺失/陈旧（本机没在用 wb-switch）：只撤掉我们之前按账本打的失效标记，
+			// 不动其他来源（401 体检/请求失败）写的失效状态。
+			r.h.syncWBSwitchReloginMarks(nil, false)
+			return nil, nil
+		}
+		// 不再回写 wb-switch 账本：账本只读借用。
+		// 把账本自己的 needs_relogin 同步成号池的 credential_invalid：这些号上游
+		// 已不认，必须退出选号并在管理页显示「登录已失效」，和 wb-switch 对齐。
+		r.h.syncWBSwitchReloginMarks(accs, true)
+		return accs, nil
+	}})
+
 	// workbuddy-desktop：直读客户端自己的 .info 快照（不依赖 wb-switch 是否在跑）。
 	// 路径**自动发现**：扫所有可能的安装形态（CN/国际版桌面端、IDE 扩展、userData），
 	// 合并结果并按 uid 取最新快照——写死单个路径会漏掉另一种形态的客户端。
@@ -165,28 +217,6 @@ func (r *autosyncRunner) buildSources() []autosyncSource {
 				ExpiresAt: a.ExpiresAt, Producer: "workbuddy",
 			})
 		}
-		return accs, nil
-	}})
-
-	// wb-switch：账本 JSON 是明文，直接读（parseCandidates 不回传令牌，故不用它）。
-	// 账本不存在 / 久未更新（wb-switch 已不用）都按「空来源」处理：不报错、不刷 WARN、
-	// 不拿陈旧令牌覆盖池里被网关刷新过的凭证——有没有 wb-switch 都要能正常跑。
-	ledger := r.h.wbLedgerPath()
-	out = append(out, autosyncSource{kind: "wb-switch", read: func() ([]autosyncAccount, error) {
-		accs, mod, err := readWBSwitchLedger(ledger)
-		if err != nil {
-			return nil, err
-		}
-		if mod.IsZero() || r.h.wbLedgerStale(mod) {
-			// 账本缺失/陈旧（本机没在用 wb-switch）：只撤掉我们之前按账本打的失效标记，
-			// 不动其他来源（401 体检/请求失败）写的失效状态。
-			r.h.syncWBSwitchReloginMarks(nil, false)
-			return nil, nil
-		}
-		// 不再回写 wb-switch 账本：两边登录态彻底分开，账本只读借用。
-		// 把账本自己的 needs_relogin 同步成号池的 credential_invalid：这些号上游
-		// 已不认，必须退出选号并在管理页显示「登录已失效」，和 wb-switch 对齐。
-		r.h.syncWBSwitchReloginMarks(accs, true)
 		return accs, nil
 	}})
 
@@ -243,6 +273,13 @@ func (r *autosyncRunner) runOnce() {
 			continue
 		}
 		r.noteOK(src.kind, len(accs))
+		// 把该来源本轮读到的 UID 集合登记为「外部软件仍在持有」：owner 判定据此
+		// 把所有来源（不只 wb-switch）的重合账号统一判成 external（只借用、不刷新）。
+		uids := make([]string, 0, len(accs))
+		for _, a := range accs {
+			uids = append(uids, a.UID)
+		}
+		r.h.setExternalSourceUIDs(src.kind, uids)
 		for _, a := range accs {
 			r.syncOne(src.kind, a)
 		}
@@ -294,23 +331,52 @@ func (r *autosyncRunner) syncOne(kind string, a autosyncAccount) {
 	if a.UID == "" || a.AccessToken == "" {
 		return
 	}
-	// F2A 自己登录的号优先：即使 wb-switch 账本里也有同一个 UID，也绝不拿账本的
-	// 副本覆盖 F2A 自己的登录态；两边各自独立登录、各自刷新。
-	if kind == "wb-switch" {
-		if cur := r.h.cfg.Pool.AuthByUID(a.UID); cur != nil && cur.CredentialOwner() == "f2a" {
+	// 账号级单写者控制面：owner=f2a / f2a_pending / reader 的号绝不能被外部来源覆盖；
+	// 只有 owner=wbsplus 或控制面无记录时才允许同步外部令牌（F2A 只读消费，不抢 Writer）。
+	if r.h.ownership != nil && !r.h.ownership.AcceptExternalSync(a.UID) {
+		r.mu.Lock()
+		r.skipped++
+		r.mu.Unlock()
+		return
+	}
+	// 来源权威地标记「需要重新登录」：不拿 access_token 探测（探测会消耗上游风控预算），
+	// 不覆盖副本，不调用刷新，只把本地池标成失效等外部重新登录。新令牌出现后自动恢复。
+	if a.NeedsRelogin {
+		if st, ok := r.h.cfg.Pool.Status(a.UID); ok {
+			reason := wbReloginInvalidPrefix
+			if kind != "wb-switch" {
+				reason = kind + " 标记登录已失效（needs_relogin），需重新登录"
+			}
+			if !st.CredentialInvalid || st.CredentialReason != reason {
+				r.h.cfg.Pool.SetCredentialInvalid(a.UID, true, reason)
+			}
+		}
+		r.mu.Lock()
+		r.skipped++
+		r.mu.Unlock()
+		return
+	}
+	// 多来源优先级（单一权威）：
+	//   - 活跃 wb-switch 账本管辖的 UID 永远以账本为准，其他来源不得覆盖；
+	//   - 池里已经是从「另一个仍在生效的外部来源」借来的凭证，也不得被当前来源覆盖；
+	//   - 如果旧来源已经明确不在了（登出/删文件/账本陈旧），允许当前来源接手覆盖。
+	if kind != "wb-switch" {
+		if r.h.owner != nil && r.h.owner.ledgerBlocksUID(a.UID) {
 			r.mu.Lock()
 			r.skipped++
 			r.mu.Unlock()
 			return
 		}
-	}
-	// 来源自己都标了「登录已失效」（wb-switch needs_relogin=true）：不要探测也不要
-	// 覆盖——探测只会再吃一次 12153/401，拿它覆盖还会把池里还能用的凭证换掉。
-	if a.NeedsRelogin {
-		r.mu.Lock()
-		r.skipped++
-		r.mu.Unlock()
-		return
+		if curEarly := r.h.cfg.Pool.AuthByUID(a.UID); curEarly != nil {
+			curOwner := strings.ToLower(strings.TrimSpace(curEarly.CredentialOwner()))
+			if curOwner != "" && curOwner != "f2a" && curOwner != strings.ToLower(kind) &&
+				r.h.externalSourceClaims(curOwner, a.UID) {
+				r.mu.Lock()
+				r.skipped++
+				r.mu.Unlock()
+				return
+			}
+		}
 	}
 	// 已被上游 11140 风控标记的账号：**连探测都不做**。
 	//
@@ -331,37 +397,22 @@ func (r *autosyncRunner) syncOne(kind string, a autosyncAccount) {
 	if cur != nil {
 		curTok := cur.AccessTokenValue()
 		if curTok == a.AccessToken {
-			// wb-switch 来源：老凭证文件可能没有 credential_owner 标记。令牌与账本
-			// 一致说明它就是账本同步来的借用凭证，补写标记为只读借用，避免被当成
-			// F2A 自有号去刷新。
-			if kind == "wb-switch" && cur.CredentialOwner() != "wb-switch" {
+			// 令牌与外部来源一致：只补齐 credential_owner 借用标记，不重复写盘、不探测。
+			if strings.ToLower(strings.TrimSpace(cur.CredentialOwner())) != strings.ToLower(kind) {
 				if err := r.writeAuthFile(kind, a); err != nil {
-					log.Printf("WARN: [autosync] 标记 wb-switch 借用凭证失败 %s：%v", labelOf(a), err)
+					log.Printf("WARN: [autosync] 标记 %s 借用凭证失败 %s：%v", kind, labelOf(a), err)
 				}
 			}
-			return // 令牌一致，无需动作
+			return
 		}
-		// 令牌不同：只有当本地令牌的过期时间严格更晚时才考虑覆盖。
-		// 相等或更早说明池里的是更新的（可能是网关自己 refresh 过），不覆盖。
-		if a.ExpiresAt <= cur.ExpiresAtValue() {
+		// 令牌不同：非 wb-switch 来源沿用过旧不覆盖保护；wb-switch 是活跃账本的权威副本。
+		ledgerBorrowed := kind == "wb-switch"
+		if !ledgerBorrowed && a.ExpiresAt <= cur.ExpiresAtValue() {
 			r.mu.Lock()
 			r.skipped++
 			r.mu.Unlock()
 			return
 		}
-		// 池里这个账号最近真实成功过 → 说明当前凭证是好的，不覆盖。
-		//
-		// 为什么需要这条：上游的账号级风控（11140「账号存在异常行为」）是**按令牌**
-		// 判的——同一账号的两把令牌可能一把被标记、一把正常（2026-12-07 实测
-		// 某账号：desktop 快照的令牌打 chat 回 11140，而 wb-switch 那把正常）。
-		// 而 billing / activity 这类接口两把都过，靠「验证令牌可用」根本分不出来，
-		// 探测用哪个模型也可能刚好避开风控触发条件。最可靠的信号是：池里当前这把
-		// 令牌**刚刚真实服务成功过**——那就没有任何理由拿别的去替换它。
-		//
-		// 例外：wb-switch 账本（kind=wb-switch）是 owner=external 账号的**权威凭证库**——
-		// wb-switch 刚换过新令牌，池里那把旧的哪怕刚刚成功过也该尽快跟上（否则等到旧
-		// 令牌过期才换，中间窗口里全部 401/冷却）。所以 wb-switch 来源绕过这条 24h 守卫，
-		// 仍然要过下面的 verify（失效/被风控的令牌照样被拦下）。
 		if kind != "wb-switch" {
 			if st, ok := r.h.cfg.Pool.Status(a.UID); ok &&
 				!st.LastSuccessTime.IsZero() && time.Since(st.LastSuccessTime) < 24*time.Hour {
@@ -375,13 +426,11 @@ func (r *autosyncRunner) syncOne(kind string, a autosyncAccount) {
 		}
 	}
 
-	// 覆盖前验证：新令牌必须能过上游（避免用失效令牌换掉能用的）。
-	if !r.verify(kind, a) {
-		r.mu.Lock()
-		r.skipped++
-		r.mu.Unlock()
-		log.Printf("[autosync] %s 的 %s 令牌验证未通过（上游拒绝），跳过覆盖", kind, labelOf(a))
-		return
+	// 外部来源是唯一权威：不探测、不刷新，直接拷贝新令牌。写盘后把旧的「来源标失效」撤掉，
+	// 让新令牌立刻参与选号（其它 401 失效由真实流量确认后自动覆盖/清除）。
+	if st, ok := r.h.cfg.Pool.Status(a.UID); ok && st.CredentialInvalid &&
+		strings.Contains(st.CredentialReason, "needs_relogin") {
+		r.h.cfg.Pool.SetCredentialInvalid(a.UID, false, "")
 	}
 
 	if err := r.writeAuthFile(kind, a); err != nil {
@@ -399,63 +448,9 @@ func (r *autosyncRunner) syncOne(kind string, a autosyncAccount) {
 		labelOf(a), kind, exp)
 }
 
-// verify 用新令牌确认它真的可用：先 billing（便宜），再**真实聊天探测**（决定性）。
-//
-// 为什么必须验聊天：2026-12-07 实测 027wuhan_do 的 desktop 快照令牌能过 billing
-// （UserResource 200），但打 /v2/chat/completions 返回 403 code 11140「账号存在
-// 异常行为」——只看 billing 会把这种「能查余额但不能聊天」的令牌判成可用，覆盖掉
-// 池里真正能用的那把。这正是「更新就覆盖」策略下最危险的误判。
-//
-// 聊天探测用极小请求（max_tokens=1）且只关心「是否被上游拒绝」：能拿到任何 SSE
-// 帧或 2xx 即视为通过；401/403/11140 这类鉴权/风控拒绝才判失败。
-func (r *autosyncRunner) verify(kind string, a autosyncAccount) bool {
-	if a.Producer != "workbuddy" {
-		return true // 其它来源的验证另走各家的接口，暂不在这里做
-	}
-	if r.h.cfg.Upstream == nil {
-		return true // 测试形态无上游客户端，跳过验证
-	}
-	tmp := &auth.Auth{UID: a.UID, AccessToken: a.AccessToken, Domain: a.Domain, ExpiresAt: a.ExpiresAt}
-	// 第一关：余额接口（便宜、无副作用）。失败直接否决。
-	if _, err := r.h.cfg.Upstream.UserResource(tmp); err != nil {
-		return false
-	}
-	// 第二关：真实聊天探测（决定性）。只发 1 个 token，请求体最小。
-	return r.probeChat(tmp)
-}
-
-// probeChat 用该账号发一次极小聊天请求，判断上游是否接受。
-// 返回 false 仅当出现「鉴权/风控类拒绝」；网络抖动等不确定情况按通过处理
-// （宁可放过一次可疑覆盖，也不要在网络不好时把同步完全停掉）。
-func (r *autosyncRunner) probeChat(a *auth.Auth) bool {
-	if r.h.cfg.Upstream == nil {
-		return true
-	}
-	body := []byte(`{"model":"glm-5.3-flash","messages":[{"role":"user","content":"hi"}],"stream":true,"max_tokens":1}`)
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	defer cancel()
-	rc, status, respBody, err := r.h.cfg.Upstream.ChatStreamContext(ctx, a, body, "", upstream.ChatMeta{})
-	if rc != nil {
-		_ = rc.Close()
-	}
-	// 上游明确拒绝：401/403 或带 11140/12153 等业务码 → 令牌不可用。
-	// err 与 respBody 都要看：ChatStreamContext 对非 2xx 会把上游 body 包进 err
-	// （*upstream.Error），只查 respBody 会漏判——实测踩过（403/11140 被判成通过）。
-	hay := strings.ToLower(string(respBody))
-	if err != nil {
-		hay += " " + strings.ToLower(err.Error())
-	}
-	if strings.Contains(hay, "11140") || strings.Contains(hay, "12153") ||
-		strings.Contains(hay, "request illegal") || strings.Contains(hay, "restrict") ||
-		status == 401 || status == 403 {
-		return false
-	}
-	// 传输层错误（连不上 / 超时）：无法判定令牌好坏，按通过处理（不因网络问题阻断同步）。
-	return true
-}
-
 // writeAuthFile 把账号写成 auths/ 下的凭证文件（扁平形，与导入同构）。
-// wb-switch 来源写 credential_owner="wb-switch"（只读借用，永不刷新）；其它来源留空。
+// 所有 autosync 来源（wb-switch / workbuddy-desktop / zcode-app / qoder-app / opencode）
+// 都是「借用外部软件登录态」：写 credential_owner=<来源名>，只读消费、永不主动刷新。
 func (r *autosyncRunner) writeAuthFile(kind string, a autosyncAccount) error {
 	dir := r.h.cfg.AuthDir
 	if dir == "" {
@@ -470,9 +465,7 @@ func (r *autosyncRunner) writeAuthFile(kind string, a autosyncAccount) error {
 		UID: a.UID, Nickname: a.Nickname, Producer: a.Producer,
 		UpstreamBase: a.UpstreamBase,
 	}
-	if kind == "wb-switch" {
-		flat.CredentialOwner = "wb-switch"
-	}
+	flat.CredentialOwner = strings.ToLower(strings.TrimSpace(kind))
 	if flat.UpstreamBase == "" && a.Producer == source.ProducerOpenCode {
 		flat.UpstreamBase = a.Domain
 	}
@@ -496,33 +489,11 @@ func (r *autosyncRunner) writeAuthFile(kind string, a autosyncAccount) error {
 // 撤标记时只撤带这个前缀的，绝不误清 401 体检/请求失败写的失效原因。
 const wbReloginInvalidPrefix = "wb-switch 标记登录已失效（needs_relogin），需重新登录"
 
-// poolCredentialSupersedesWBLedger 池里当前凭证是否比 wb-switch 账本里的更新。
-// 用户在 F2A 里重新登录后，auths 里是新会话（expiry 更晚、token 不同），而 wb-switch
-// 账本仍留着旧会话的 needs_relogin=true。这时不能再用旧账本把新登录打回「登录已失效」。
-func (h *Handler) poolCredentialSupersedesWBLedger(a autosyncAccount) bool {
-	if h.cfg.Pool == nil || a.UID == "" {
-		return false
-	}
-	cur := h.cfg.Pool.AuthByUID(a.UID)
-	if cur == nil {
-		return false
-	}
-	curTok := strings.TrimSpace(cur.AccessTokenValue())
-	if curTok == "" {
-		return false
-	}
-	// 同一把 token：账本说它已被吊销，这个判定仍然成立。
-	if lt := strings.TrimSpace(a.AccessToken); lt != "" && curTok == lt {
-		return false
-	}
-	return credentialSupersedesLedger(cur.ExpiresAtValue(), a.ExpiresAt)
-}
-
 // syncWBSwitchReloginMarks 把 wb-switch 账本的 needs_relogin 映射到号池的
 // credential_invalid。active=false（账本缺失/陈旧/本机没在用 wb-switch）时清空
 // 之前按账本打的标记，这样以后彻底弃用 wb-switch 也不会留下永久的假失效。
-// 池内已有比账本更新的凭证（例如刚在 F2A 里重新登录）时，旧账本的标记不生效，
-// 并撤掉之前按旧账本打上的标记。
+// 活跃账本是 WorkBuddy 唯一权威：即使 auth 文件带 f2a 标记或 expiry 更新，
+// 只要账本仍说该 UID 会话失效，就照账本标记，防止旧副本继续被使用/刷新。
 // 只动 credentialInvalid，不碰 disabled/manualDisabled。
 func (h *Handler) syncWBSwitchReloginMarks(accs []autosyncAccount, active bool) {
 	if h.cfg.Pool == nil {
@@ -534,11 +505,13 @@ func (h *Handler) syncWBSwitchReloginMarks(accs []autosyncAccount, active bool) 
 			if a.UID == "" || !a.NeedsRelogin {
 				continue
 			}
-			// F2A 自己登录的号归 F2A 管，wb-switch 账本的失效标记只管借用的副本。
-			if cur := h.cfg.Pool.AuthByUID(a.UID); cur != nil && cur.CredentialOwner() == "f2a" {
+			// 已被显式接管（owner=f2a/f2a_pending/reader）的号不受旧 wbsplus 账本失效标记影响。
+			if h.ownership != nil && !h.ownership.AcceptExternalSync(a.UID) {
 				continue
 			}
-			if h.poolCredentialSupersedesWBLedger(a) {
+			// 账本标 needs_relogin 只代表不能刷新交给它；若这把 access_token 已经
+			// F2A 实测可用，就继续借用，不能再把它标成失效（F2A 只借用、不刷新）。
+			if a.AccessToken != "" && h.wbTokenVerifiedOK(a.UID, a.AccessToken) {
 				continue
 			}
 			need[a.UID] = true
@@ -700,7 +673,7 @@ func readQoderApp(dir string) ([]autosyncAccount, error) {
 	}}, nil
 }
 
-// NewAutosyncRunner 导出构造（gateway 用）。interval<=0 走默认 30s。
+// NewAutosyncRunner 导出构造（gateway 用）。interval<=0 走默认 5m。
 func NewAutosyncRunner(h *Handler, interval time.Duration) *autosyncRunner {
 	return newAutosyncRunner(h, interval)
 }

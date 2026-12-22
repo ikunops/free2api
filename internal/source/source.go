@@ -71,6 +71,10 @@ type Flat struct {
 	// CredentialOwner 这份凭证归谁刷新：f2a = free2api 自己登录/导入，自刷；
 	// wb-switch = 从 wb-switch 账本借来只读使用，永不刷新。空 = 历史文件按既有规则判定。
 	CredentialOwner string `json:"credential_owner,omitempty"`
+	// WriterInstance / OwnershipEpoch：账号级单写者归属。新登录写入本机实例 ID；
+	// 拷贝到其它机器后不匹配，默认只读，直到显式登录接管生成新会话。
+	WriterInstance string `json:"writer_instance,omitempty"`
+	OwnershipEpoch int64  `json:"ownership_epoch,omitempty"`
 }
 
 // Kind 一类「源」（生产者）。Available=false 表示本机没有该工具的数据，
@@ -102,8 +106,12 @@ type Candidate struct {
 	ExpiresAt  int64  `json:"expires_at"`
 	Expired    bool   `json:"expired"`
 	HasRefresh bool   `json:"has_refresh"`
-	Imported   bool   `json:"imported"`
-	ImportedAs string `json:"imported_as,omitempty"`
+	// Invalid 上游/来源已明确判定这把凭据失效（needs_relogin 或号池 credential_invalid）。
+	// 前端必须优先按它显示「已失效」，不能只看 JWT 时间没过期就写「有效」。
+	Invalid       bool   `json:"invalid,omitempty"`
+	InvalidReason string `json:"invalid_reason,omitempty"`
+	Imported      bool   `json:"imported"`
+	ImportedAs    string `json:"imported_as,omitempty"`
 
 	// 以下为 zcode 这类「凭据形态不同的源」补充的字段（workbuddy 侧留空，零回归）。
 	// Producer 该候选归属的 AI 客户端；Models 账号自带的模型 id 清单（**不是** agent
@@ -849,6 +857,11 @@ func parseCandidates(raw []byte, importedDir string) ([]Candidate, error) {
 			}
 			continue
 		}
+		var meta struct {
+			NeedsRelogin       bool   `json:"needs_relogin"`
+			NeedsReloginReason string `json:"needs_relogin_reason"`
+		}
+		_ = json.Unmarshal(it, &meta)
 		c := Candidate{
 			ID:         p.UID,
 			Label:      labelOf(p),
@@ -857,6 +870,13 @@ func parseCandidates(raw []byte, importedDir string) ([]Candidate, error) {
 			ExpiresAt:  p.ExpiresAt,
 			Expired:    isExpired(p.ExpiresAt),
 			HasRefresh: p.RefreshToken != "",
+		}
+		if meta.NeedsRelogin {
+			c.Invalid = true
+			c.InvalidReason = meta.NeedsReloginReason
+			if c.InvalidReason == "" {
+				c.InvalidReason = "来源标记需要重新登录"
+			}
 		}
 		if fn, ok := existing[p.UID]; ok {
 			c.Imported = true
@@ -930,6 +950,10 @@ type ImportOptions struct {
 	// UpstreamBase 显式指定该批账号要打的上游 base（空 = 按 Producer 取缺省）。
 	// 落盘在凭证文件的 upstream_base 键，导入后仍可单独改。
 	UpstreamBase string
+	// Owner 外部来源名（wb-switch / workbuddy-desktop / zcode-app / ...）。
+	// 非空表示这是从外部软件借来的只读凭证：写盘时写入 credential_owner，
+	// 让号池按借用凭证处理（排后、永不主动刷新），且在源端令牌变化时允许覆盖旧副本。
+	Owner string
 }
 
 // normalized 补默认来源归属。**只补 Method，绝不补 Producer**：
@@ -1017,10 +1041,27 @@ func importBlob(kind, authDir string, raw []byte, ids []string, opt ImportOption
 		if opt.UpstreamBase != "" {
 			p.UpstreamBase = opt.UpstreamBase
 		}
+		if opt.Owner != "" {
+			p.CredentialOwner = opt.Owner
+		}
 		dest := filepath.Join(authDir, AuthFileName(p.UID))
-		if _, serr := os.Stat(dest); serr == nil {
-			res.Skipped = append(res.Skipped, p.UID)
-			continue
+		if rawOld, serr := os.ReadFile(dest); serr == nil {
+			var prev Flat
+			if json.Unmarshal(rawOld, &prev) == nil {
+				// 外部来源导入是「只读借用的同步」：令牌/归属都没变就跳过；
+				// 源端换了新令牌就覆盖副本并保持 credential_owner，不消费 RT。
+				sameTok := prev.AccessToken == p.AccessToken && prev.RefreshToken == p.RefreshToken
+				sameOwner := opt.Owner == "" || strings.EqualFold(prev.CredentialOwner, opt.Owner)
+				if sameTok && sameOwner {
+					res.Skipped = append(res.Skipped, p.UID)
+					continue
+				}
+			}
+			if opt.Owner == "" {
+				// 粘贴/通用导入不覆盖已有文件（历史语义）。
+				res.Skipped = append(res.Skipped, p.UID)
+				continue
+			}
 		}
 		if werr := writeFlatAtomic(dest, p); werr != nil {
 			res.Errors = append(res.Errors, p.UID+": "+werr.Error())

@@ -90,23 +90,28 @@ func TestAutosyncOverwritesWhenNewerAndVerified(t *testing.T) {
 	}
 }
 
-// TestAutosyncRejectsUnverifiedToken 新令牌验证不通过 → 不覆盖（保住池里能用的令牌）。
-func TestAutosyncRejectsUnverifiedToken(t *testing.T) {
+// TestAutosyncCopiesNewTokenWithoutProbing 新设计：同步阶段不做任何网络探测，
+// 外部来源令牌更新就直接拷贝（令牌好坏由真实流量 401 路径判定），避免探测本身触发风控。
+func TestAutosyncCopiesNewTokenWithoutProbing(t *testing.T) {
 	dir := t.TempDir()
 	a := &auth.Auth{UID: "u1", AccessToken: "old-token", Domain: "www.codebuddy.cn", ExpiresAt: 1000000000}
 	p := testPoolWith(a)
-	h := NewHandler(Config{Pool: p, AuthDir: dir, Upstream: autosyncTestUpstream(t, "good-token")})
+	h := NewHandler(Config{Pool: p, AuthDir: dir})
 	r := newAutosyncRunner(h, 0)
 
 	r.syncOne("test", autosyncAccount{
-		UID: "u1", AccessToken: "dead-token", Domain: "www.codebuddy.cn",
-		ExpiresAt: 2000000000, Producer: "workbuddy", // 更新但验证不过
+		UID: "u1", AccessToken: "new-token", Domain: "www.codebuddy.cn",
+		ExpiresAt: 2000000000, Producer: "workbuddy",
 	})
-	if r.written != 0 || r.skipped != 1 {
-		t.Fatalf("written=%d skipped=%d，验证失败时应跳过", r.written, r.skipped)
+	if r.written != 1 {
+		t.Fatalf("written=%d，外部来源的新令牌应被动拷贝，不应探测拦截", r.written)
 	}
-	if _, err := os.Stat(filepath.Join(dir, "workbuddy-u1.json")); err == nil {
-		t.Fatal("验证失败的令牌不应写出")
+	raw, err := os.ReadFile(filepath.Join(dir, "workbuddy-u1.json"))
+	if err != nil {
+		t.Fatalf("新令牌应写出: %v", err)
+	}
+	if !strings.Contains(string(raw), "new-token") {
+		t.Fatalf("写出内容不含新令牌: %s", raw)
 	}
 }
 
@@ -199,16 +204,17 @@ func TestReadWBSwitchLedgerArrayShape(t *testing.T) {
 	}
 }
 
-// TestAutosyncRejectsTokenThatOnlyPassesBilling 回归 2026-12-07 的实测：
-// 某令牌能过 billing（UserResource 200）但打聊天被 11140 拒绝。只验 billing 的
-// 旧实现会判它可用并覆盖掉池里真正能用的令牌——必须两关都过才算可用。
-func TestAutosyncRejectsTokenThatOnlyPassesBilling(t *testing.T) {
+// TestAutosyncCopiesTokenWithoutCallingUpstream 新设计：不探测 billing/chat，
+// 来源令牌一变就直接覆盖；上游调用计数必须为 0。
+func TestAutosyncCopiesTokenWithoutCallingUpstream(t *testing.T) {
 	dir := t.TempDir()
 	old := &auth.Auth{UID: "u1", AccessToken: "good-token", Domain: "www.workbuddy.ai", ExpiresAt: 1000000000}
 	p := testPoolWith(old)
 	// billing 对所有令牌 200；聊天只对 good-token 放行，其余回 11140。
+	var calls int
 	up := &upstream.Client{
 		HTTP: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			calls++
 			if strings.Contains(r.URL.Path, "chat") {
 				if r.Header.Get("Authorization") == "Bearer good-token" {
 					return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": []string{"text/event-stream"}},
@@ -230,11 +236,15 @@ func TestAutosyncRejectsTokenThatOnlyPassesBilling(t *testing.T) {
 		UID: "u1", AccessToken: "billing-only-token", Domain: "www.workbuddy.ai",
 		ExpiresAt: 2000000000, Producer: "workbuddy",
 	})
-	if r.written != 0 {
-		t.Fatalf("written=%d，只过 billing、聊天被 11140 拒绝的令牌不应覆盖", r.written)
+	if r.written != 1 {
+		t.Fatalf("written=%d，外部来源更新应直接拷贝", r.written)
 	}
-	if _, err := os.Stat(filepath.Join(dir, "workbuddy-u1.json")); err == nil {
-		t.Fatal("不应写出凭证文件")
+	if calls != 0 {
+		t.Fatalf("同步阶段不应发起任何上游探测，实际调用 %d 次", calls)
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, "workbuddy-u1.json"))
+	if err != nil || !strings.Contains(string(raw), "billing-only-token") {
+		t.Fatalf("应写入来源新令牌: err=%v raw=%s", err, raw)
 	}
 }
 
@@ -334,26 +344,45 @@ func TestReadWBSwitchLedgerNeedsRelogin(t *testing.T) {
 	}
 }
 
-// TestAutosyncSkipsNeedsReloginAccount 来源自己标了登录失效（wb-switch needs_relogin）→
-// 不探测、不覆盖，连 Upstream 都不应被调用。
-func TestAutosyncSkipsNeedsReloginAccount(t *testing.T) {
+// TestAutosyncNeedsReloginMarksInvalidWithoutProbing：来源权威地标了 needs_relogin 时，
+// F2A 不探测、不拷贝、不刷新，只把号池标成失效等待外部重新登录；外部换了新令牌且清除
+// needs_relogin 后，自动拷贝并恢复。
+func TestAutosyncNeedsReloginMarksInvalidWithoutProbing(t *testing.T) {
 	dir := t.TempDir()
 	a := &auth.Auth{UID: "u1", AccessToken: "pool-token", Domain: "www.codebuddy.cn", ExpiresAt: 1000000000}
 	p := testPoolWith(a)
-	probes := 0
-	up := &upstream.Client{HTTP: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
-		probes++
-		return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": []string{"application/json"}},
-			Body: io.NopCloser(strings.NewReader(`{"code":0,"data":{"accounts":[]}}`))}, nil
-	})}}
-	h := NewHandler(Config{Pool: p, AuthDir: dir, Upstream: up})
+	h := NewHandler(Config{Pool: p, AuthDir: dir})
 	r := newAutosyncRunner(h, 0)
+
 	r.syncOne("wb-switch", autosyncAccount{
-		UID: "u1", AccessToken: "revoked-token", RefreshToken: "rt", Domain: "www.codebuddy.cn",
+		UID: "u1", AccessToken: "dead-token", RefreshToken: "rt", Domain: "www.codebuddy.cn",
 		ExpiresAt: 2000000000, Producer: "workbuddy", NeedsRelogin: true,
 	})
-	if probes != 0 || r.written != 0 || r.skipped != 1 {
-		t.Fatalf("probes=%d written=%d skipped=%d，needs_relogin 的账号应直接跳过", probes, r.written, r.skipped)
+	if r.written != 0 || r.skipped != 1 {
+		t.Fatalf("needs_relogin：written=%d skipped=%d", r.written, r.skipped)
+	}
+	if st, _ := p.Status("u1"); !st.CredentialInvalid || !strings.HasPrefix(st.CredentialReason, "wb-switch 标记登录已失效") {
+		t.Fatalf("应标记 needs_relogin 失效：%+v", st)
+	}
+	// 同一把令牌再次同步：仍不写盘、不探测。
+	r.syncOne("wb-switch", autosyncAccount{
+		UID: "u1", AccessToken: "dead-token", RefreshToken: "rt", Domain: "www.codebuddy.cn",
+		ExpiresAt: 2000000000, Producer: "workbuddy", NeedsRelogin: true,
+	})
+	if r.written != 0 || r.skipped != 2 {
+		t.Fatalf("重复同步：written=%d skipped=%d", r.written, r.skipped)
+	}
+
+	// 重新登录后来源换了新令牌且不再标 needs_relogin：被动拷贝并解除失效。
+	r.syncOne("wb-switch", autosyncAccount{
+		UID: "u1", AccessToken: "good-token", RefreshToken: "rt2", Domain: "www.codebuddy.cn",
+		ExpiresAt: 2000000000, Producer: "workbuddy",
+	})
+	if r.written != 1 {
+		t.Fatalf("新令牌应被借用写入，written=%d", r.written)
+	}
+	if st, _ := p.Status("u1"); st.CredentialInvalid {
+		t.Fatalf("新令牌写入后应撤掉 needs_relogin 失效标记：%+v", st)
 	}
 }
 

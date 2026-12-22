@@ -83,6 +83,33 @@ type Auth struct {
 	// credentialOwner 凭证归属："f2a" = free2api 自有（可刷新）；"wb-switch" =
 	// 从 wb-switch 只读借来（绝不刷新、不写回）。空 = 历史凭证走原有 owner 判定。
 	credentialOwner string
+	// writerInstance / ownershipEpoch：账号级单写者归属（见 server/ownership.go）。
+	// 只有 writer_instance == 本机实例 ID 且 credential_owner == "f2a" 的账号才由本机刷新；
+	// 拷贝到另一台机器后 writer_instance 不匹配，自动降级为只读 reader。
+	writerInstance  string
+	ownershipEpoch  int64
+}
+
+// WriterInstance 返回创建/接管该凭证的本机实例 ID。
+func (a *Auth) WriterInstance() string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.writerInstance
+}
+
+// OwnershipEpoch 返回共享控制面里的归属代次。
+func (a *Auth) OwnershipEpoch() int64 {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.ownershipEpoch
+}
+
+// SetOwnership 写入归属实例与代次。
+func (a *Auth) SetOwnership(instance string, epoch int64) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.writerInstance = strings.TrimSpace(instance)
+	a.ownershipEpoch = epoch
 }
 
 // producerZCode 静态密钥型生产者的标识（与 source.ProducerZCode / upstream.ProducerZCode
@@ -109,11 +136,25 @@ const producerQoder = "qoder"
 // Lock 供同进程内其他包（upstream.RefreshToken）在改写 Auth 字段期间加锁。
 func (a *Auth) Lock() { a.mu.Lock() }
 
-// CredentialOwner 返回凭证归属（"f2a" / "wb-switch" / ""）。
+// CredentialOwner 返回凭证归属（"f2a" / "wb-switch" / "workbuddy-desktop" /
+// "zcode-app" / "qoder-app" / "opencode" / ""）。
 func (a *Auth) CredentialOwner() string {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return a.credentialOwner
+}
+
+// IsBorrowedCredentialOwner 判断 owner 标记是否表示「从其它软件只读借来的凭证」。
+// 显式 "f2a" 与空串（历史凭证，走运行时 owner 判定）都算自有；任一非空外部来源
+// 名称都算借用——F2A 对这些号只消费、永不刷新，避免和其它软件抢一次性 refresh token。
+func IsBorrowedCredentialOwner(owner string) bool {
+	owner = strings.ToLower(strings.TrimSpace(owner))
+	return owner != "" && owner != "f2a"
+}
+
+// IsBorrowed 该凭证是否带外部借用标记（只读消费、永不刷新）。
+func (a *Auth) IsBorrowed() bool {
+	return IsBorrowedCredentialOwner(a.CredentialOwner())
 }
 
 // SetCredentialOwner 设置凭证归属。
@@ -444,6 +485,8 @@ func Parse(raw []byte) (*Auth, error) {
 			QoderMachineID string `json:"qoder_machine_id"`
 			// CredentialOwner 顶层 credential_owner（两形共用）。
 			CredentialOwner string `json:"credential_owner"`
+			WriterInstance  string `json:"writer_instance"`
+			OwnershipEpoch  int64  `json:"ownership_epoch"`
 		}
 		if err := json.Unmarshal(raw, &n); err != nil {
 			return nil, fmt.Errorf("storage_parse_error: %w", err)
@@ -464,6 +507,8 @@ func Parse(raw []byte) (*Auth, error) {
 			zcodeDeviceMID:  n.ZCodeDeviceMID,
 			qoderMachineID:  n.QoderMachineID,
 			credentialOwner: n.CredentialOwner,
+			writerInstance:  n.WriterInstance,
+			ownershipEpoch:  n.OwnershipEpoch,
 		}
 	} else {
 		var f struct {
@@ -482,6 +527,8 @@ func Parse(raw []byte) (*Auth, error) {
 			ZCodeDeviceMID  string `json:"zcode_device_mid"`
 			QoderMachineID  string `json:"qoder_machine_id"`
 			CredentialOwner string `json:"credential_owner"`
+			WriterInstance  string `json:"writer_instance"`
+			OwnershipEpoch  int64  `json:"ownership_epoch"`
 		}
 		if err := json.Unmarshal(raw, &f); err != nil {
 			return nil, fmt.Errorf("storage_parse_error: %w", err)
@@ -502,6 +549,8 @@ func Parse(raw []byte) (*Auth, error) {
 			zcodeDeviceMID:  f.ZCodeDeviceMID,
 			qoderMachineID:  f.QoderMachineID,
 			credentialOwner: f.CredentialOwner,
+			writerInstance:  f.WriterInstance,
+			ownershipEpoch:  f.OwnershipEpoch,
 		}
 	}
 	if strings.TrimSpace(a.AccessToken) == "" {
@@ -560,6 +609,12 @@ func (a *Auth) SaveAtomic() error {
 	}
 	if a.credentialOwner != "" {
 		doc["credential_owner"] = a.credentialOwner
+	}
+	if a.writerInstance != "" {
+		doc["writer_instance"] = a.writerInstance
+	}
+	if a.ownershipEpoch > 0 {
+		doc["ownership_epoch"] = a.ownershipEpoch
 	}
 	raw, err := json.MarshalIndent(doc, "", "  ")
 	if err != nil {

@@ -328,13 +328,14 @@ func ImportOpenCodeKeysAs(authDir string, keys []string, opt ImportOptions) (Imp
 		}
 		f := Flat{
 			// accessToken 承载上游 Bearer：OpenCode 的 api key 直接当 Bearer 用。
-			AccessToken:  key,
-			Realm:        "cn",
-			Domain:       base,
-			UID:          uid,
-			Nickname:     label,
-			Producer:     ProducerOpenCode,
-			UpstreamBase: base,
+			AccessToken:     key,
+			Realm:           "cn",
+			Domain:          base,
+			UID:             uid,
+			Nickname:        label,
+			Producer:        ProducerOpenCode,
+			UpstreamBase:    base,
+			CredentialOwner: opt.Owner,
 		}
 		if raw, rerr := os.ReadFile(dest); rerr == nil {
 			var prev Flat
@@ -405,12 +406,13 @@ func ImportOpenCodeAs(path, authDir string, ids []string, opt ImportOptions) (Im
 			AccessToken: acc.Key,
 			// realm 显式写 cn：OpenCode 无双域概念；写死避免 realm backfill 把文件
 			// 重写成嵌套形（keepalive/refresh 对 OpenCode 账号无意义）。
-			Realm:        "cn",
-			Domain:       base,
-			UID:          uid,
-			Nickname:     openCodeLabel(acc.Provider),
-			Producer:     ProducerOpenCode,
-			UpstreamBase: base,
+			Realm:           "cn",
+			Domain:          base,
+			UID:             uid,
+			Nickname:        openCodeLabel(acc.Provider),
+			Producer:        ProducerOpenCode,
+			UpstreamBase:    base,
+			CredentialOwner: opt.Owner,
 		}
 		if raw, rerr := os.ReadFile(dest); rerr == nil {
 			var prev Flat

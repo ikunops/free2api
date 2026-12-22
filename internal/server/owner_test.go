@@ -94,9 +94,11 @@ func TestOwnerNilLedgerFn(t *testing.T) {
 	}
 }
 
-// TestOwnerNewerPoolCredentialTakesOver 池内凭证比 wb-switch 账本里的更新（重新登录拿到新会话）
-// → 这个号归 F2A 自己刷新，不再当 external 等旧 refresh token 去刷。
-func TestOwnerNewerPoolCredentialTakesOver(t *testing.T) {
+// TestOwnerNewerPoolCredentialDoesNotTakeOverActiveLedger 活跃 wb-switch 账本存在时，
+// 即使池内凭证 expiry 更晚（F2A 重复登录或桌面端拿到新副本），也必须保持 external：
+// 同一 UID 两份 refresh token 各自刷新仍会互踢，账本活跃期只能有一个刷新者。
+// 账本不存在/陈旧（ownerOf=free）时才会走 F2A 自刷。
+func TestOwnerNewerPoolCredentialDoesNotTakeOverActiveLedger(t *testing.T) {
 	p := testPoolWith(
 		&auth.Auth{UID: "u1", Domain: "www.codebuddy.cn", AccessToken: "new", ExpiresAt: 2000000600},
 		&auth.Auth{UID: "u2", Domain: "www.codebuddy.cn", AccessToken: "old", ExpiresAt: 2000000000},
@@ -108,23 +110,54 @@ func TestOwnerNewerPoolCredentialTakesOver(t *testing.T) {
 			{UID: "u2", ExpiresAt: 2000000000},
 		}, time.Now(), nil
 	})
-	if got := h.refreshOwnerOf("u1"); got != ownerFree {
-		t.Errorf("池内凭证更新的 u1 owner=%q want free", got)
+	if got := h.refreshOwnerOf("u1"); got != ownerExternal {
+		t.Errorf("活跃账本内即使池内凭证更新的 u1 也必须 owner=external，得 %q", got)
 	}
 	if got := h.refreshOwnerOf("u2"); got != ownerExternal {
-		t.Errorf("账本与池内同时刻旧凭证的 u2 owner=%q want external", got)
+		t.Errorf("账本内 u2 owner=%q want external", got)
 	}
 }
 
-// TestShouldRefreshTokenNoResolver Handler 未初始化 owner（测试形态）→ 允许刷新。
+// TestOwnerHasActiveLedger 活跃账本/读不到账本时阻止 F2A WorkBuddy 登录；
+// 账本缺失或陈旧时恢复 F2A 自主登录。
+func TestOwnerHasActiveLedger(t *testing.T) {
+	now := time.Now()
+	active := newOwnerResolver(func() ([]autosyncAccount, time.Time, error) {
+		return []autosyncAccount{{UID: "u1"}}, now, nil
+	})
+	if !active.hasActiveLedger() {
+		t.Fatal("有账号的活跃账本应判 active")
+	}
+	unreadable := newOwnerResolver(func() ([]autosyncAccount, time.Time, error) {
+		return nil, now, errors.New("corrupt")
+	})
+	if !unreadable.hasActiveLedger() {
+		t.Fatal("账本存在但读不了时应保守判 active")
+	}
+	absent := newOwnerResolver(func() ([]autosyncAccount, time.Time, error) {
+		return nil, time.Time{}, nil
+	})
+	if absent.hasActiveLedger() {
+		t.Fatal("账本不存在时应判非 active")
+	}
+	stale := newOwnerResolver(func() ([]autosyncAccount, time.Time, error) {
+		return []autosyncAccount{{UID: "u1"}}, now.Add(-10 * 24 * time.Hour), nil
+	})
+	stale.staleAfter = 7 * 24 * time.Hour
+	if stale.hasActiveLedger() {
+		t.Fatal("账本陈旧接管后应判非 active")
+	}
+}
+
+// TestShouldRefreshTokenNoResolver 无控制面/无归属记录：无法证明自己是唯一 Writer，一律保守只读。
 func TestShouldRefreshTokenNoResolver(t *testing.T) {
 	h := &Handler{}
-	if !h.ShouldRefreshToken("any") {
-		t.Error("owner 为 nil 时应允许刷新")
+	if h.ShouldRefreshToken("any") {
+		t.Error("无 ownership 控制面时应保守拒绝刷新")
 	}
 }
 
-// TestShouldRefreshTokenWithOwner 有 owner 时按判定返回。
+// TestShouldRefreshTokenWithOwner 账本内与账本外（无控制面记录）都不允许本实例刷新。
 func TestShouldRefreshTokenWithOwner(t *testing.T) {
 	h := &Handler{owner: newOwnerResolver(func() ([]autosyncAccount, time.Time, error) {
 		return []autosyncAccount{{UID: "ext"}}, time.Now(), nil
@@ -132,7 +165,7 @@ func TestShouldRefreshTokenWithOwner(t *testing.T) {
 	if h.ShouldRefreshToken("ext") {
 		t.Error("账本内的号不应允许本实例刷新")
 	}
-	if !h.ShouldRefreshToken("free-one") {
-		t.Error("账本外的号应允许本实例刷新")
+	if h.ShouldRefreshToken("free-one") {
+		t.Error("没有 ownership 归属记录的号（旧凭证/拷贝凭证）应按 reader 只读")
 	}
 }

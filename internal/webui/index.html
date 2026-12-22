@@ -2022,7 +2022,9 @@ function panelCandidates(){
     var first;
     if (x.imported) first = '<span class="tag mut">已导入</span>';
     else first = '<input type="checkbox" data-cand="' + esc(x.id) + '"' + (S.checked[x.id] ? " checked" : "") + ' style="width:auto">';
-    var state = (x.expired ? '<span class="tag err">已过期</span>' : '<span class="tag ok">有效</span>') +
+    var state = (x.expired ? '<span class="tag err">已过期</span>'
+      : x.invalid ? '<span class="tag err" title="' + esc(x.invalid_reason || "") + '">已失效</span>'
+      : '<span class="tag">未过期</span>') +
       (x.has_refresh ? ' <span class="tag">可刷新</span>' : "");
     return '<tr class="' + dim + '"><td style="width:56px">' + first + '</td>' +
       '<td><b>' + esc(x.label || x.id) + '</b>' + (x.realm ? ' <span class="tag">' + esc(x.realm) + '</span>' : "") +
@@ -2518,7 +2520,9 @@ function poolMenuItems(v){
   var a = v.a, relogin = v.login === "relogin", caps = poolCaps(), it = [];
   var external = a && a.refresh_owner === "external";   // 登录态由 wb-switch 维护，网关不抢刷
   if (caps.refresh && !relogin && !v.keyClient && !external) it.push(["refresh", "刷新凭证", "马上向上游换一个新的访问凭证", "key", 0]);
-  if (external) it.push(["refresh-ext", "由 wb-switch 刷新", "该号登录态由 wb-switch 维护；停用 wb-switch 后账本消失或超过 7 天未更新，网关会自动接管刷新", "key", 0]);
+  if (external && v.client === "workbuddy") it.push(["takeover", "在 F2A 登录并接管", "显式把 Writer 切到本机 F2A：旧 Writer 立即停刷，浏览器重新登录拿全新 AT/RT（副本只读，不能自动接管）", "key", 0]);
+  if (a && a.owner_role === "f2a" && v.client === "workbuddy") it.push(["release", "交还给 WB-Switch-Plus", "同机显式让权：最新令牌写入共享控制面，owner 切回 wbsplus，F2A 立刻退回只读", "key", 0]);
+  if (external) it.push(["refresh-ext", "由 wb-switch 刷新", "该号登录态由外部 Writer 维护，free2api 只读消费；要改由本机刷新请用「在 F2A 登录并接管」", "key", 0]);
   if (caps.checkin && v.client === "workbuddy" && !relogin) it.push(["signin", "立即签到", "今天手动签到一次，顺便查最新余额", "signin", 0]);
   if (v.local && !relogin) it.push(["recover", "从本机登录态更新", "本机有一份不一样的登录态，覆盖进号池", "refresh", 0]);
   it.push(["note", "编辑备注", "只存在本机，用来区分账号", "pencil", 0]);
@@ -2583,7 +2587,16 @@ async function poolMenuAction(mi, uid, trigger){
   if (mi === "note"){ openNote(v, trigger); return; }
   if (mi === "delete"){ openDelete(v, trigger); return; }
   if (mi === "refresh"){ await refreshAccount(uid); return; }
-  if (mi === "refresh-ext"){ toast("ok", "这个号的登录态由 wb-switch 维护，网关不抢刷；wb-switch 刷新后会自动同步进来", 5200); return; }
+  if (mi === "refresh-ext"){ toast("ok", "这个号由外部 Writer 刷新，free2api 只读消费；要改由本机刷新请用「在 F2A 登录并接管」", 5200); return; }
+  if (mi === "takeover"){ await openRelogin(uid, trigger, true); return; }
+  if (mi === "release"){
+    try {
+      await api("/admin/accounts/" + encodeURIComponent(uid) + "/ownership/release", { method: "POST", body: {} });
+      toast("ok", "已交还 WB-Switch-Plus；F2A 已退回只读", 5200);
+      await loadStatus(); render();
+    } catch (e){ toast("err", (e && e.message) || "交还失败", 7000); }
+    return;
+  }
   if (mi === "signin"){ await checkinAccount(uid); return; }
   if (mi === "recover"){ await recoverOne(uid, trigger); return; }
   if (mi === "enable" || mi === "disable" || mi === "revive"){ await acctOp(uid, mi); focusRow(uid); }
@@ -2629,7 +2642,7 @@ function openNote(v, trigger){
   requestAnimationFrame(function(){ $("#noteEdit").select(); });
 }
 
-function openRelogin(uid, trigger){
+function openRelogin(uid, trigger, takeover){
   var v = poolByUid(uid);
   if (!v) return;
   // 上一个号的登录会话还挂着（例如点了「下一个」）：先取消，避免两个会话并存。
@@ -2639,6 +2652,7 @@ function openRelogin(uid, trigger){
   }
   L.warn = ""; L.openError = ""; L.left = L.total;
   L.mode = "relogin"; L.uid = uid; L.realm = v.realm || "cn"; L.note = v.note || "";
+  L.takeover = !!takeover || v.refresh_owner === "external";
   startLogin(2, trigger);
   announce("正在等待登录 " + v.nick);
   beginLogin();
@@ -2827,7 +2841,7 @@ function showDlg(d, trigger){
 /* openAdd 添加账号：清空登录态、从第 1 步（选版本）开始走登录流程。
    与 openRelogin 的区别：那是给某个已有账号重新登录，这是新加一个号。 */
 function openAdd(trigger){
-  L.mode = "add"; L.account = null; L.uid = "";
+  L.mode = "add"; L.account = null; L.uid = ""; L.takeover = false;
   startLogin(1, trigger);
   announce("添加账号：先选择版本");
 }
@@ -2866,7 +2880,7 @@ async function beginLogin(){
   drawDialog(); focusDialog();
   announce("正在向授权服务要登录链接");
   try {
-    var r = await api("/admin/login/start", { method: "POST", body: { realm: L.realm, note: L.note, overwrite: L.mode === "relogin", open: false } });
+    var r = await api("/admin/login/start", { method: "POST", body: { realm: L.realm, note: L.note, overwrite: L.mode === "relogin", open: false, takeover: !!L.takeover, uid: L.takeover ? L.uid : undefined } });
     if (seq !== L.seq) return;       // 用户中途关了对话框又重开：这次的结果作废
     L.id = r.id; L.url = r.url; L.realm = r.realm || L.realm;
     L.total = r.expires_in || 600; L.left = L.total;

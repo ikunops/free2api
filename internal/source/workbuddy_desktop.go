@@ -722,20 +722,30 @@ func ImportWorkBuddyDesktopAs(dir, authDir string, ids []string, opt ImportOptio
 		}
 		uid := WbDeskUID(a.UID)
 		dest := filepath.Join(authDir, AuthFileName(uid))
-		if _, serr := os.Stat(dest); serr == nil {
-			res.Skipped = append(res.Skipped, uid)
-			continue
-		}
 		f := Flat{
-			AccessToken:  a.AccessToken,
-			RefreshToken: a.RefreshToken,
-			ExpiresAt:    a.ExpiresAt,
-			Domain:       a.Domain,
-			Realm:        a.Realm,
-			UID:          uid,
-			EnterpriseID: a.EnterpriseID,
-			Nickname:     a.Label(),
-			Producer:     ProducerWorkbuddy,
+			AccessToken:     a.AccessToken,
+			RefreshToken:    a.RefreshToken,
+			ExpiresAt:       a.ExpiresAt,
+			Domain:          a.Domain,
+			Realm:           a.Realm,
+			UID:             uid,
+			EnterpriseID:    a.EnterpriseID,
+			Nickname:        a.Label(),
+			Producer:        ProducerWorkbuddy,
+			CredentialOwner: opt.Owner,
+		}
+		if rawOld, serr := os.ReadFile(dest); serr == nil {
+			var prev Flat
+			if json.Unmarshal(rawOld, &prev) == nil &&
+				prev.AccessToken == f.AccessToken && prev.RefreshToken == f.RefreshToken &&
+				(opt.Owner == "" || strings.EqualFold(prev.CredentialOwner, opt.Owner)) {
+				res.Skipped = append(res.Skipped, uid)
+				continue
+			}
+			if opt.Owner == "" {
+				res.Skipped = append(res.Skipped, uid)
+				continue
+			}
 		}
 		if werr := writeFlatAtomic(dest, f); werr != nil {
 			res.Errors = append(res.Errors, uid+": "+werr.Error())

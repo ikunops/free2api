@@ -218,6 +218,21 @@ func (h *Handler) adminSourceCandidates(w http.ResponseWriter, r *http.Request) 
 	if cands == nil {
 		cands = []source.Candidate{} // 空数组而非 null：前端 .map 不炸
 	}
+	// 候选状态与账号池统一口径：号池已被真实请求/来源标成 credential_invalid 的，
+	// 候选列表必须同步显示「已失效」，不能只看 JWT exp 没到就显示「有效」。
+	if h.cfg.Pool != nil {
+		for i := range cands {
+			if st, ok := h.cfg.Pool.Status(cands[i].ID); ok && st.CredentialInvalid {
+				cands[i].Invalid = true
+				if st.CredentialReason != "" {
+					if cands[i].InvalidReason != "" {
+						cands[i].InvalidReason += "；"
+					}
+					cands[i].InvalidReason += st.CredentialReason
+				}
+			}
+		}
+	}
 	// 导入 0 条（如账本为空）也要给 note，别让前端显示成"加载失败"。
 	if len(cands) == 0 && note == "" {
 		note = "该源当前没有可导入的账号"
@@ -458,6 +473,23 @@ func (h *Handler) adminSourceImport(w http.ResponseWriter, r *http.Request) {
 		Method: strings.TrimSpace(body.Method),
 		Detail: strings.TrimSpace(body.Detail),
 	}
+	// 外部登录态来源统一标记 credential_owner=来源名：导入即借用、只读，绝不主动刷新。
+	switch strings.TrimSpace(body.Kind) {
+	case "", "wb-switch", "switch", "current":
+		opt.Owner = "wb-switch"
+	case "workbuddy-desktop":
+		opt.Owner = "workbuddy-desktop"
+	case "zcode-app":
+		opt.Owner = "zcode-app"
+	case "qoder-app":
+		opt.Owner = "qoder-app"
+	case "zcode-switch", "zcode":
+		opt.Owner = "zcode-switch"
+	case "opencode", "opencode-keys":
+		opt.Owner = "opencode"
+	case "kilo":
+		opt.Owner = "kilo"
+	}
 	var res source.ImportResult
 	switch strings.TrimSpace(body.Kind) {
 	case "", "wb-switch", "switch", "current":
@@ -518,6 +550,10 @@ func (h *Handler) adminSourceImport(w http.ResponseWriter, r *http.Request) {
 		if strings.TrimSpace(body.Text) == "" {
 			writeOpenAIError(w, http.StatusBadRequest, "invalid_request", "text is required for kind=import")
 			return
+		}
+		// 粘贴/文件导入的账号默认只读 reader：拷贝来的 RT 不激活，不允许自动成为 Writer。
+		if opt.Owner == "" {
+			opt.Owner = "reader"
 		}
 		if opt.Method == "" {
 			opt.Method = source.MethodFile

@@ -51,7 +51,7 @@ func (h *Handler) adminGrowthRunAccount(w http.ResponseWriter, r *http.Request) 
 		status := http.StatusBadGateway
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			status = http.StatusGatewayTimeout
-		} else if strings.Contains(err.Error(), "不存在") || strings.Contains(err.Error(), "不参与") || strings.Contains(err.Error(), "停用") {
+		} else if strings.Contains(err.Error(), "不存在") || strings.Contains(err.Error(), "不参与") || strings.Contains(err.Error(), "停用") || strings.Contains(err.Error(), "凭证已失效") {
 			status = http.StatusBadRequest
 		}
 		writeOpenAIError(w, status, "growth_run_failed", err.Error())

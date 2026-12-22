@@ -35,12 +35,13 @@ func (h *Handler) adminAccountRefresh(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// 该号归外部管理器（wb-switch）→ 网关不抢刷：refresh_token 一次性，谁先刷另一边就作废。
-	if h.refreshOwnerOf(uid) == ownerExternal {
+	if h.refreshOwnerOf(uid) != ownerFree {
 		writeOpenAIErrorHint(w, http.StatusConflict, "refresh_blocked",
-			"该账号登录态由 wb-switch 维护（owner=external），网关不抢刷，避免 refresh token 互相作废",
-			"等 wb-switch 刷新后由自动同步带入；要立即用本机最新登录态可点「从本机登录态更新」。停用 wb-switch 时账本消失/超时后会自动接管刷新。")
+			"该账号不是由本机 free2api 独占刷新（owner 非 f2a / 实例不匹配 / 只读 reader），网关不抢刷",
+			"若确认改由 free2api 维护，请对该账号执行「在 F2A 登录并接管」，获得全新会话后再刷新。")
 		return
 	}
+	oldRT := acct.RefreshTokenValue()
 	if err := h.cfg.Upstream.RefreshToken(acct); err != nil {
 		var ue *upstream.Error
 		if errors.As(err, &ue) && ue.Kind == upstream.ErrSessionDead {
@@ -51,6 +52,12 @@ func (h *Handler) adminAccountRefresh(w http.ResponseWriter, r *http.Request) {
 		}
 		h.cfg.Pool.NoteError(uid)
 		writeOpenAIError(w, http.StatusBadGateway, "refresh_failed", "刷新凭证失败："+err.Error())
+		return
+	}
+	if h.ownership != nil && !h.ownership.CommitRefresh(uid, oldRT,
+		acct.AccessTokenValue(), acct.RefreshTokenValue(), acct.ExpiresAtValue()) {
+		writeOpenAIError(w, http.StatusConflict, "ownership_changed",
+			"刷新在途期间归属已变化（可能被其它实例接管），本次刷新结果未写回")
 		return
 	}
 	acct.BackfillRealm()

@@ -53,9 +53,11 @@ func TestSyncWBSwitchReloginMarks(t *testing.T) {
 	}
 }
 
-// TestSyncWBSwitchReloginMarksNewerPoolCredentialWins 用户在 F2A 里重新登录拿到新会话后，
-// 旧 wb-switch 账本的 needs_relogin 不能把新会话重新打回失效；之前按旧账本打的标记下一轮要自动撤掉。
-func TestSyncWBSwitchReloginMarksNewerPoolCredentialWins(t *testing.T) {
+// TestSyncWBSwitchReloginMarksAuthoritativeOverNewerPoolCredential 活跃 wb-switch 账本是
+// WorkBuddy 凭据唯一权威：即使 auths 里残留一份 expiry 更晚/凭据不同的副本（F2A 重复登录
+// 或桌面端快照），只要账本标记该 UID needs_relogin，也必须按账本标失效并阻止使用/抢刷，
+// 必须在 WB-Switch-Plus 重新登录（或账本陈旧/消失后 F2A 才接管）。
+func TestSyncWBSwitchReloginMarksAuthoritativeOverNewerPoolCredential(t *testing.T) {
 	p := testPoolWith(
 		&auth.Auth{UID: "u1", Domain: "www.codebuddy.cn", AccessToken: "new-token-u1", ExpiresAt: 2000000600},
 		&auth.Auth{UID: "u2", Domain: "www.codebuddy.cn", AccessToken: "old-token-u2", ExpiresAt: 2000000000},
@@ -65,21 +67,18 @@ func TestSyncWBSwitchReloginMarksNewerPoolCredentialWins(t *testing.T) {
 		{UID: "u1", AccessToken: "old-token-u1", ExpiresAt: 2000000000, NeedsRelogin: true},
 		{UID: "u2", AccessToken: "old-token-u2", ExpiresAt: 2000000000, NeedsRelogin: true},
 	}
-	// 模拟上一轮旧账本已经给 u1 打过失效标记
 	p.SetCredentialInvalid("u1", true, wbReloginInvalidPrefix)
 	h.syncWBSwitchReloginMarks(accs, true)
-	if st, _ := p.Status("u1"); st.CredentialInvalid {
-		t.Fatalf("u1 池内凭证比旧账本新，不应被旧 needs_relogin 打回失效：%+v", st)
+	if st, _ := p.Status("u1"); !st.CredentialInvalid {
+		t.Fatalf("活跃账本标 needs_relogin 时，即使池内副本更新也必须标失效：%+v", st)
 	}
 	if st, _ := p.Status("u2"); !st.CredentialInvalid {
-		t.Fatal("u2 池内仍是账本里那把旧 token，应标失效")
+		t.Fatal("u2 应标失效")
 	}
-	// 同 token 即使 expiry 被改得更晚也不接管（账本说的是同一把已吊销凭证）
-	p3 := testPoolWith(&auth.Auth{UID: "u3", Domain: "www.codebuddy.cn", AccessToken: "same-token", ExpiresAt: 2000000600})
-	h3 := NewHandler(Config{Pool: p3})
-	h3.syncWBSwitchReloginMarks([]autosyncAccount{{UID: "u3", AccessToken: "same-token", ExpiresAt: 2000000000, NeedsRelogin: true}}, true)
-	if st, _ := p3.Status("u3"); !st.CredentialInvalid {
-		t.Fatal("同一把 token 仍应按账本标失效")
+	// 账本缺失/陈旧 → 撤销 wb-switch 来源的失效标记，F2A 自己的副本可重新使用。
+	h.syncWBSwitchReloginMarks(nil, false)
+	if st, _ := p.Status("u1"); st.CredentialInvalid {
+		t.Fatalf("账本不活跃后应撤掉标记：%+v", st)
 	}
 }
 

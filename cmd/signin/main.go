@@ -76,7 +76,10 @@ func main() {
 		}
 
 		// refresh 过期 token（归 wb-switch 维护的号不抢刷，直接用现有令牌签到）
-		if a.NeedsRefresh(2*3600) && !(ledgerUnreadable || owned[a.UID]) {
+		// 显式 credential_owner 为任一外部来源（wb-switch / 桌面端 / 应用登录态）的借用
+	// 凭证同样永不刷新；活跃账本内 UID 由 owned 拦截。
+		wbOwned := ledgerUnreadable || owned[a.UID] || a.IsBorrowed()
+		if a.NeedsRefresh(2*3600) && !wbOwned {
 			if err := up.RefreshToken(a); err != nil {
 				r.status = refreshStatusOf(err)
 				r.detail = "refresh: " + short(err.Error())

@@ -180,6 +180,9 @@ func (h *Handler) adminImport(w http.ResponseWriter, r *http.Request) {
 		Method:   source.MethodFile,
 		Producer: "", // 由条目自带的 producer 决定（不覆盖）
 		Detail:   "admin import",
+		// 从别处拷贝/导入的账号默认只读 reader：不因本机没有 wbsplus 而自动成为 Writer；
+		// 要刷新必须在本机显式登录并接管，得到全新 AT/RT 会话。
+		Owner: "reader",
 	}
 	res, err := source.ImportJSONAs(dir, payload, nil, opt)
 	if err != nil {

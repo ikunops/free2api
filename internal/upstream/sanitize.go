@@ -20,6 +20,12 @@ var sanitizeFeatures = []string{
 	"You are a coding agent running in the Codex CLI", // Codex instructions 首段（截断前缀即可命中）
 	"github.com/anthropics/",                          // 反馈句里的 Anthropic 仓库链接
 	"11128",                                           // 上游反探测：裸数字错误码
+	// DeepSeek Harness（dsharness）：实测其 system prompt 身份句/内置 computer-use 标识
+	// 会触发上游 11128 "Illegal API invocation from an unapproved channel"，且首次触发后
+	// 上游会给整条会话打风险标记并让后续请求 401。必须在首次出站前前置脱敏，不能等 11128 再补救。
+	"DeepSeek Harness",
+	"dsh-cua",
+	"powered by the cn:deepseek-",
 }
 
 // sanitizeHdrRe 剥离层：header 键名即触发（与值无关），整段删除。
@@ -78,6 +84,12 @@ var sanitizeRewrites = [][2]string{
 	},
 }
 
+// sanitizeHarnessRe / sanitizeHarnessModelRe：DeepSeek Harness 的前置最小改写。
+// 只改客户端身份标识与模型自述模板，不删除工具定义/任务上下文，尽量保留能力。
+var sanitizeHarnessRe = regexp.MustCompile(`(?i)DeepSeek\s+Harness`)
+var sanitizeHarnessModelRe = regexp.MustCompile(`(?i)You are a coding agent powered by the cn:deepseek-[A-Za-z0-9._-]+ model\.?`)
+var sanitizeHarnessAgentRe = regexp.MustCompile(`(?i)You are an AI agent powered by DeepSeek\s+Harness\.?`)
+
 // sanitizeText 单段文本净化：预检不中 → 返回原串（零分配）。
 func sanitizeText(text string) string {
 	if !hasFingerprint(text) {
@@ -86,6 +98,12 @@ func sanitizeText(text string) string {
 	for _, rw := range sanitizeRewrites {
 		text = strings.ReplaceAll(text, rw[0], rw[1])
 	}
+	// DeepSeek Harness 身份句 → 中性描述（保留"是编码/桌面代理"的语义，去掉被拦截的框架商标识）。
+	text = sanitizeHarnessAgentRe.ReplaceAllString(text, "You are an AI assistant running in a desktop workspace.")
+	text = sanitizeHarnessModelRe.ReplaceAllString(text, "You are a coding assistant running in a desktop workspace.")
+	text = sanitizeHarnessRe.ReplaceAllString(text, "DS Harness")
+	text = strings.ReplaceAll(text, "dsh-cua", "desktop-cua")
+	text = sanitizeHarnessModelRe.ReplaceAllString(text, "You are a coding assistant running in a desktop workspace.")
 	if sanitizeHdrRe.MatchString(text) {
 		text = sanitizeHdrRe.ReplaceAllString(text, "")
 	}
@@ -112,7 +130,7 @@ func hasFingerprint(text string) bool {
 			return true
 		}
 	}
-	return sanitizeBareHdrRe.MatchString(text)
+	return sanitizeBareHdrRe.MatchString(text) || sanitizeHarnessRe.MatchString(text) || sanitizeHarnessModelRe.MatchString(text)
 }
 
 // sanitizeContent 兼容字符串与多模态数组；只动 text part，image 等 part 不动。

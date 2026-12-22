@@ -50,7 +50,7 @@ func TestAgentPurposeHeadersSet(t *testing.T) {
 		{"X-Agent-Purpose", "conversation"},
 		{"X-IDE-Name", "WorkBuddy"},
 		{"X-IDE-Type", "WorkBuddy"},
-		{"X-Product", "WorkBuddy"},
+		{"X-Product", "SaaS"},
 	} {
 		if got := h.Get(tc.header); got != tc.want {
 			t.Errorf("%s = %q want %q", tc.header, got, tc.want)
@@ -72,7 +72,7 @@ func TestAttributionIncludesIDEVersion(t *testing.T) {
 		{"X-IDE-Name", "WorkBuddy"},
 		{"X-IDE-Type", "WorkBuddy"},
 		{"X-IDE-Version", "6.0.0"},
-		{"X-Product", "WorkBuddy"},
+		{"X-Product", "SaaS"},
 	} {
 		if got := h.Get(tc.header); got != tc.want {
 			t.Errorf("%s = %q want %q", tc.header, got, tc.want)
@@ -99,7 +99,7 @@ func TestProductDefaultWorkBuddyFingerprint(t *testing.T) {
 	c := &Client{} // ClientName 空 → 默认 WorkBuddy 指纹
 	h := chatHeadersReq(t, c, a, "")
 	for hdr, want := range map[string]string{
-		"X-Product":       "WorkBuddy",
+		"X-Product":       "SaaS",
 		"X-IDE-Name":      "WorkBuddy",
 		"X-IDE-Type":      "WorkBuddy",
 		"X-IDE-Version":   "5.8.4",
@@ -132,14 +132,14 @@ func TestProductWorkBuddy_WhenConfigured(t *testing.T) {
 	a := &auth.Auth{AccessToken: "at", UID: "u1"}
 	c := &Client{ClientName: "WorkBuddy"}
 	h := chatHeadersReq(t, c, a, "")
-	if got := h.Get("X-Product"); got != "WorkBuddy" {
-		t.Errorf("X-Product = %q want %q", got, "WorkBuddy")
+	if got := h.Get("X-Product"); got != "SaaS" {
+		t.Errorf("X-Product = %q want %q", got, "SaaS")
 	}
-	// client_name 其他值也应跟随。
+	// 官方 5.13.2 网关请求 X-Product 固定 SaaS，不随 client_name 变。
 	c2 := &Client{ClientName: "MyEditor"}
 	h2 := chatHeadersReq(t, c2, a, "")
-	if got := h2.Get("X-Product"); got != "MyEditor" {
-		t.Errorf("X-Product = %q want %q", got, "MyEditor")
+	if got := h2.Get("X-Product"); got != "SaaS" {
+		t.Errorf("X-Product = %q want %q", got, "SaaS")
 	}
 }
 

@@ -80,6 +80,7 @@ func ImportKilo(authDir string, ids []string, opt ImportOptions) (ImportResult, 
 		return res, nil
 	}
 	f := KiloFlat()
+	f.CredentialOwner = opt.Owner
 	if base := strings.TrimSpace(opt.UpstreamBase); base != "" {
 		f.UpstreamBase, f.Domain = base, base
 	}

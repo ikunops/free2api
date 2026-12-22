@@ -27,7 +27,10 @@ type Config struct {
 	// 由 gateway 注入：账本里有该号（owner=external）时返回 false，
 	// 避免与 wb-switch 各刷一次、互相作废 refresh_token（详见 server/owner.go）。
 	ShouldRefresh    func(uid string) bool
-	Upstream         *upstream.Client
+	// CommitRefresh 刷新成功后把新 token 提交到账号级单写者控制面（校验 owner/epoch/used RT）。
+	// 返回 false = 在途期间归属已被接管：旧 Writer 的结果必须丢弃、不得写回。
+	CommitRefresh func(uid, usedRT, newAT, newRT string, exp int64) bool
+	Upstream      *upstream.Client
 	CheckinHours     []int // 默认 [9, 21]
 	TravelHours      []int // 默认 [9,21]：一趟派出 + 一趟领奖闭环
 	ActivityHours    []int // 默认 [10]
@@ -427,6 +430,14 @@ func (s *Scheduler) checkinAll(mode checkinRealmMode) ([]CheckinOutcome, error) 
 	out := make([]CheckinOutcome, 0, len(statuses))
 	var okN, alreadyN, failN, skipN int
 	for _, st := range statuses {
+		// 借用凭证由外部软件（wbsplus）负责自动签到，定时全量任务不重复打；
+		// 手动 CheckinOne 仍可单独触发。
+		if a := s.cfg.Pool.AuthByUID(st.UID); a != nil && a.IsBorrowed() {
+			oc := CheckinOutcome{UID: st.UID, Nickname: st.Nickname, Status: CheckinSkipped, Detail: "borrowed credential: 由 wbsplus 自动签到"}
+			skipN++
+			out = append(out, oc)
+			continue
+		}
 		oc := s.checkinOneMode(st, mode)
 		// 计数统一由最终状态推导（与旧逻辑等价：refresh 失败/资源查询失败都会被
 		// refreshBalance 置为 CheckinFail、被计进 failN）。
@@ -486,6 +497,13 @@ func (s *Scheduler) checkinOneMode(st pool.Status, mode checkinRealmMode) Checki
 		oc.Status, oc.Detail = CheckinSkipped, "no credentials"
 		return oc
 	}
+	// 上游已明确拒绝的凭证（WB-Switch-Plus 标 needs_relogin、体检 401/403 等）
+	// 不再拿去签到/查余额：既不会成功，也徒增 401 噪音。WBA 仍按原设计包含
+	// Disabled=true 的可用凭证账号，但 credential_invalid 是另一维，必须跳过。
+	if st.CredentialInvalid {
+		oc.Status, oc.Detail = CheckinSkipped, "credential invalid"
+		return oc
+	}
 	// producer 门控：非 WorkBuddy 号（zcode/opencode/kilo/qoder）没有签到体系，
 	// 不打 daily-checkin（以前只靠 refreshToken 是否为空过滤，qoder 有 refreshToken
 	// 被误打 401 计 fail）。Qoder 顺手刷一下余额（/quota/usage），失败只记日志。
@@ -517,6 +535,7 @@ func (s *Scheduler) checkinOneMode(st pool.Status, mode checkinRealmMode) Checki
 	// 停机跨过 token 有效期（关机过夜/容器长期停跑）时先补一次刷新，否则签到必然 401 白跑。
 	// refresh_disabled / owner=external 时跳过（外部负责刷新）。
 	if s.shouldRefresh(st.UID) && a.NeedsRefresh(checkinRefreshSkew) {
+		oldAT, oldRT, oldExp := a.AccessTokenValue(), a.RefreshTokenValue(), a.ExpiresAtValue()
 		if err := s.cfg.Upstream.RefreshToken(a); err != nil {
 			log.Printf("checkin %s refresh: %v", logfmt.Label(st.UID, st.Nickname), err)
 			var ue *upstream.Error
@@ -531,6 +550,8 @@ func (s *Scheduler) checkinOneMode(st pool.Status, mode checkinRealmMode) Checki
 				oc.Status, oc.Detail = CheckinFail, "refresh: "+err.Error()
 				return oc
 			}
+		} else if !s.commitRefreshed(st.UID, a, oldRT, oldAT, oldExp) {
+			log.Printf("checkin %s: ownership changed during refresh, discarded stale result", logfmt.Label(st.UID, st.Nickname))
 		} else {
 			a.BackfillRealm() // 老 auth 空 realm → 落盘前补标识（幂等：已有不动）
 			if err := a.SaveAtomic(); err != nil {
@@ -650,7 +671,7 @@ func (s *Scheduler) runActivity(ctx context.Context) {
 	count := s.cfg.ActivityReportCount
 	first := true
 	for _, st := range s.cfg.Pool.List() {
-		if st.Disabled {
+		if st.Disabled || st.CredentialInvalid {
 			continue
 		}
 		a := s.cfg.Pool.AuthByUID(st.UID)
@@ -659,6 +680,9 @@ func (s *Scheduler) runActivity(ctx context.Context) {
 		}
 		if !isWorkBuddyAccount(a) {
 			continue // 活跃上报是 WorkBuddy 连登/领猫体系：zcode/opencode/kilo/qoder 不参与
+		}
+		if !s.ensureTaskToken(st, a) {
+			continue
 		}
 		// global 账号同样上报（PR #45 实测国际版 /v2/report 在 workbuddy.ai 上 code=0 OK，
 		// 点亮连登）；realmBase 路由/头由 upstream.billingJSON/BillingHeaders 按 realm 切。
@@ -888,6 +912,26 @@ func (s *Scheduler) markRewardClaimed(uid string) {
 // 传 nil 等价于全部允许。
 func (s *Scheduler) SetShouldRefresh(f func(uid string) bool) { s.cfg.ShouldRefresh = f }
 
+// SetCommitRefresh 注入控制面提交回调（gateway 主 handler 建好后调用）。
+func (s *Scheduler) SetCommitRefresh(f func(uid, usedRT, newAT, newRT string, exp int64) bool) {
+	s.cfg.CommitRefresh = f
+}
+
+// commitRefreshed 在刷新成功后提交归属控制面；失败时把内存凭证还原成刷新前快照，
+// 防止旧 Writer 在接管之后继续拿自己的新 token 使用/落盘。
+func (s *Scheduler) commitRefreshed(uid string, a *auth.Auth, usedRT, oldAT string, oldExp int64) bool {
+	if s.cfg.CommitRefresh == nil {
+		return true
+	}
+	if s.cfg.CommitRefresh(uid, usedRT, a.AccessTokenValue(), a.RefreshTokenValue(), a.ExpiresAtValue()) {
+		return true
+	}
+	a.Lock()
+	a.AccessToken, a.RefreshToken, a.ExpiresAt = oldAT, usedRT, oldExp
+	a.Unlock()
+	return false
+}
+
 // shouldRefresh 该账号是否允许本实例刷新 token。
 // 两个否决条件：全局 refresh_disabled，或 gateway 注入的 ShouldRefresh 说「这号归外部」。
 func (s *Scheduler) shouldRefresh(uid string) bool {
@@ -896,6 +940,55 @@ func (s *Scheduler) shouldRefresh(uid string) bool {
 	}
 	if s.cfg.ShouldRefresh != nil && !s.cfg.ShouldRefresh(uid) {
 		return false
+	}
+	return true
+}
+
+// ensureTaskToken 任务执行前补票（活跃上报/旅行/成长任务统一入口）：
+//   - 只有本实例拥有刷新权（owner free/self，不是活跃账本借用号）才允许刷新；
+//   - 仅当 access token 临近过期或已过期时刷新，成功落盘并清错误；
+//   - 刷新返回的若是明确会话失效，按号池连续计数口径累计，不立刻误杀；
+//   - 刷新失败但旧 token 仍未过期时继续执行（与原签到口径一致）；已过期才返回 false。
+//
+// 活跃账本账号 shouldRefresh=false：这里完全不碰 refresh token，只等 autosync 把
+// WB-Switch-Plus 刷新后的新令牌同步进来，延续「单写者刷新」约束。
+func (s *Scheduler) ensureTaskToken(st pool.Status, a *auth.Auth) bool {
+	if a == nil || a.AccessTokenValue() == "" {
+		return false
+	}
+	// 没有 refresh token 的账号本来就不能刷新：沿用旧行为直接放行，
+	// 由上游判定凭证是否有效（也避免测试/临时导入凭证无谓报错）。
+	if a.RefreshTokenValue() == "" {
+		return true
+	}
+	if s.cfg.Upstream == nil {
+		return true
+	}
+	if !s.shouldRefresh(st.UID) || !a.NeedsRefresh(checkinRefreshSkew) {
+		return true
+	}
+	oldAT, oldRT, oldExp := a.AccessTokenValue(), a.RefreshTokenValue(), a.ExpiresAtValue()
+	if err := s.cfg.Upstream.RefreshToken(a); err != nil {
+		log.Printf("task %s refresh: %v", logfmt.Label(st.UID, st.Nickname), err)
+		var ue *upstream.Error
+		if errors.As(err, &ue) && ue.Kind == upstream.ErrSessionDead {
+			if s.cfg.Pool.NoteSessionDead(st.UID) {
+				log.Printf("WARN: task %s: 连续 %d 次 12153 session dead — 禁用",
+					logfmt.Label(st.UID, st.Nickname), pool.SessionDeadThreshold())
+			}
+		} else {
+			s.cfg.Pool.NoteError(st.UID)
+		}
+		return !a.NeedsRefresh(0)
+	}
+	s.cfg.Pool.ClearSessionDead(st.UID)
+	if !s.commitRefreshed(st.UID, a, oldRT, oldAT, oldExp) {
+		log.Printf("task %s: ownership changed during refresh, discarded stale result", logfmt.Label(st.UID, st.Nickname))
+		return !a.NeedsRefresh(0)
+	}
+	a.BackfillRealm()
+	if err := a.SaveAtomic(); err != nil {
+		log.Printf("task %s save: %v", logfmt.Label(st.UID, st.Nickname), err)
 	}
 	return true
 }
@@ -913,12 +1006,16 @@ func (s *Scheduler) RunKeepaliveNow() {
 		if a == nil || a.RefreshTokenValue() == "" {
 			continue
 		}
+		if a.IsBorrowed() {
+			continue // 借用凭证永不刷新，刷新权归外部所有者
+		}
 		if s.cfg.Upstream.RefreshDisabled {
 			continue // 本实例不刷新（外部账号管理器负责）
 		}
 		if !s.shouldRefresh(st.UID) {
 			continue // 本实例不刷新（refresh_disabled 或该号归外部管理器）
 		}
+		oldAT, oldRT, oldExp := a.AccessTokenValue(), a.RefreshTokenValue(), a.ExpiresAtValue()
 		if err := s.cfg.Upstream.RefreshToken(a); err != nil {
 			log.Printf("keepalive %s: %v", logfmt.Label(st.UID, st.Nickname), err)
 			var ue *upstream.Error
@@ -930,7 +1027,11 @@ func (s *Scheduler) RunKeepaliveNow() {
 			continue
 		}
 		s.cfg.Pool.ClearSessionDead(st.UID) // 刷新成功清误判计数，失败不该累计
-		a.BackfillRealm()                   // 老 auth 空 realm → 落盘前补标识（幂等：已有不动）
+		if !s.commitRefreshed(st.UID, a, oldRT, oldAT, oldExp) {
+			log.Printf("keepalive %s: ownership changed during refresh, discarded stale result", logfmt.Label(st.UID, st.Nickname))
+			continue
+		}
+		a.BackfillRealm() // 老 auth 空 realm → 落盘前补标识（幂等：已有不动）
 		if err := a.SaveAtomic(); err != nil {
 			log.Printf("keepalive %s save: %v", logfmt.Label(st.UID, st.Nickname), err)
 		}

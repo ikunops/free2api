@@ -67,8 +67,11 @@ type Config struct {
 	AuthDir string
 	// WBLedgerPath WorkBuddy Switch 账本路径覆盖；空 = ~/.wb-switch/accounts.json。
 	WBLedgerPath string
+	// OwnershipFile 跨进程账号级单写者控制面（F2A 与 wbsplus 共享）。
+	// 空 = 与 WBLedgerPath 同目录的 ownership.json。
+	OwnershipFile string
 	// WBLedgerStaleAfter 账本超过多久没更新就视为 wb-switch 已不在用、网关接管刷新。
-	// 0 = 不启用该判定（账本存在就永远 external）；生产默认 168h（gateway config 注入）。
+	// 仅保留兼容字段；当前归属以 OwnershipFile 的 owner/writer_instance/epoch 为准。
 	WBLedgerStaleAfter time.Duration
 	// ZCodeDir zcode-switch 账号目录覆盖；空 = ~/.zcode-switch/accounts。
 	ZCodeDir string
@@ -187,7 +190,23 @@ type Handler struct {
 	modelDead *ModelDeadList
 	// owner 刷新所有权判定（owner.go）：账本里有该号 → external（网关不刷），
 	// 否则 free（网关自刷）。运行时动态判定，不落盘到凭证文件。
-	owner *ownerResolver
+	owner     *ownerResolver
+	// ownership 账号级单写者控制面（跨进程共享 ownership.json）。
+	ownership *ownershipStore
+	// wbOKMu/wbOKToken 记录经 F2A 实测可用（billing + 聊天探测都过）的 wb-switch
+	// 账本令牌：uid → access_token。账本标了 needs_relogin（刷新失败）只说明不能再去
+	// 刷新，不代表这把 access_token 不能用；实测可用就继续借用、不刷新，也不让
+	// needs_relogin 把它打成 credential_invalid。令牌一变即失效（按 token 全等比对）。
+	wbOKMu    sync.Mutex
+	wbOKToken map[string]string
+	// ownerSrcMu/ownerSrcUIDs 记录最近一轮 autosync 从各个「外部软件登录态来源」
+	// （wb-switch 账本、WorkBuddy 桌面端、ZCode/Qoder 等）成功读到的 UID 集合。
+	// 只要某个 UID 还存在于任一活的外部来源里，F2A 就判定 owner=external：
+	// 即使 F2A 自己的 auths/ 里也有一份同 UID 副本，也绝不刷新（单写者）。
+	// 来源读取失败时保留上一份集合（保守）；来源明确返回空（登出/删除）才清空。
+	ownerSrcMu    sync.RWMutex
+	ownerSrcUIDs  map[string]map[string]bool
+	ownerSrcReady map[string]bool // 来源本轮是否成功读过（区分「读过且没有」与「还没读/读失败」）
 }
 
 // creditsPrewarmDelay：启动后多久在后台预热一次余额。生产固定 3s（让监听先就绪）。
@@ -235,6 +254,11 @@ func NewHandler(cfg Config) *Handler {
 		return readWBSwitchLedger(ledgerPath)
 	})
 	h.owner.staleAfter = cfg.WBLedgerStaleAfter
+	ownPath := cfg.OwnershipFile
+	if ownPath == "" {
+		ownPath = filepath.Join(filepath.Dir(ledgerPath), "ownership.json")
+	}
+	h.ownership = newOwnershipStore(ownPath)
 	h.mux.HandleFunc("POST /v1/chat/completions", h.withAuth(h.chatCompletions))
 	// Responses 出口：Codex 等只认 wire_api="responses" 的客户端直连本进程，
 	// 不再需要外挂一个协议翻译进程（见 sink.go / internal/responses）。
@@ -258,6 +282,8 @@ func NewHandler(cfg Config) *Handler {
 		h.mux.HandleFunc("POST /admin/accounts/{uid}/revive", h.withAuth(h.adminAccountRevive))
 		// 手动刷新凭证：不必等到临近过期，强制向上游换一次 access_token。
 		h.mux.HandleFunc("POST /admin/accounts/{uid}/refresh", h.withAuth(h.adminAccountRefresh))
+		// 账号级单写者：同机显式把 Writer 交还给 WB-Switch-Plus（写共享控制面 + 最新令牌）。
+		h.mux.HandleFunc("POST /admin/accounts/{uid}/ownership/release", h.withAuth(h.adminOwnershipRelease))
 		// 体检：实测每个账号的凭证是否被上游接受（401/403 → credential_invalid）。
 		// 与 refresh 的区别：refresh 是「换新令牌」，probe 是「只验不改」。
 		h.mux.HandleFunc("POST /admin/probe", h.withAuth(h.adminProbe))
@@ -467,6 +493,13 @@ func (h *Handler) accountsWithOwner() []map[string]any {
 			owner = "external"
 		}
 		m["refresh_owner"] = owner
+		role, writerInst, epoch := h.ownershipLabel(st.UID, h.cfg.Pool.AuthByUID(st.UID))
+		m["owner_role"] = role
+		m["writer_instance"] = writerInst
+		m["ownership_epoch"] = epoch
+		if h.ownership != nil {
+			m["local_instance"] = h.ownership.InstanceID()
+		}
 		out = append(out, m)
 	}
 	return out
@@ -2360,6 +2393,9 @@ func (h *Handler) chatEndpoint(w http.ResponseWriter, r *http.Request, proto cha
 		// owner 判定见 owner.go：账本里有这个号 → 由 wb-switch 刷新，网关抢着刷会互踢。
 		if !h.cfg.Upstream.RefreshDisabled && h.refreshOwnerOf(acct.UID) == ownerFree &&
 			acct.NeedsRefresh(h.cfg.RefreshSkew) {
+			oldRT := acct.RefreshTokenValue()
+			oldAT := acct.AccessTokenValue()
+			oldExp := acct.ExpiresAtValue()
 			if err := h.cfg.Upstream.RefreshToken(acct); err != nil {
 				lastErr = err
 				var ue *upstream.Error
@@ -2374,6 +2410,16 @@ func (h *Handler) chatEndpoint(w http.ResponseWriter, r *http.Request, proto cha
 				if !rotateBackoff(i, r.Context()) {
 					break // ctx 取消：终止轮转（refresh 失败换号退避，WAF P0-2）
 				}
+				continue
+			}
+			// 刷新在途期间若发生显式接管（owner/epoch 变化），旧 Writer 的结果不能落盘/生效。
+			if h.ownership != nil && !h.ownership.CommitRefresh(acct.UID, oldRT,
+				acct.AccessTokenValue(), acct.RefreshTokenValue(), acct.ExpiresAtValue()) {
+				acct.Lock()
+				acct.AccessToken, acct.RefreshToken, acct.ExpiresAt = oldAT, oldRT, oldExp
+				acct.Unlock()
+				lastErr = errors.New("ownership changed during refresh; stale writer result discarded")
+				fail(acct.UID)
 				continue
 			}
 			acct.BackfillRealm() // 老 auth 空 realm → 落盘前补标识（幂等：已有不动）

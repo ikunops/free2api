@@ -465,8 +465,9 @@ func importZCodeAccounts(accounts []ZCodeAccount, authDir string, ids []string, 
 			// 观测凭据一并落盘：zcodejwttoken + device mid 在 zcode 生态里原本只躺在
 			// 账本或应用私有目录里，号池文件不带的话，换机器 / 删账本后就再也读不到
 			// 这个号的套餐到期与剩余额度了。device mid 账本没带时用本机应用级的兜底。
-			ZCodeJWT:       acc.JWT,
-			ZCodeDeviceMID: firstNonEmpty(acc.DeviceMID, ZCodeAppDeviceMID("")),
+			ZCodeJWT:        acc.JWT,
+			ZCodeDeviceMID:  firstNonEmpty(acc.DeviceMID, ZCodeAppDeviceMID("")),
+			CredentialOwner: opt.Owner,
 		}
 		if werr := writeFlatAtomic(dest, f); werr != nil {
 			res.Errors = append(res.Errors, uid+": "+werr.Error())

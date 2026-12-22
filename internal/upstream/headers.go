@@ -296,6 +296,10 @@ func (c *Client) injectConversationHeaders(req *http.Request, meta ChatMeta, a *
 	}
 	req.Header.Set("X-Conversation-ID", convID)
 	req.Header.Set("X-Conversation-Request-ID", convReqID)
+	// 官方 5.13.2 applyGatewayHeaders 还会发 acp-connection-id（每条连接一个 UUID）。
+	// 缺这组渠道头时 /v2/chat/completions 会回 400 11128 "Illegal API invocation
+	// from an unapproved channel"，连续命中还会触发会话风控吊销。
+	req.Header.Set("acp-connection-id", session.NewUUIDv7())
 	req.Header.Set("X-Conversation-Message-ID", messageID)
 	req.Header.Set("X-Request-ID", messageID)
 	req.Header.Set("X-Root-Request-ID", convReqID)
@@ -362,12 +366,10 @@ func (c *Client) injectAttribution(req *http.Request, a *auth.Auth) {
 	req.Header.Set("X-IDE-Name", name)
 	req.Header.Set("X-IDE-Type", name)
 	req.Header.Set("X-IDE-Version", c.clientVersion())
-	// 国际版官方客户端 X-Product 是 SaaS（不是 WorkBuddy）；CN 保持既有 WorkBuddy。
-	if a != nil && a.IsGlobal() {
-		req.Header.Set("X-Product", "SaaS")
-	} else {
-		req.Header.Set("X-Product", name)
-	}
+	// 官方 5.13.2 网关请求（applyGatewayHeaders/buildVlmGatewayHeaders）把 X-Product
+	// 设为 deploymentType 缺省 SaaS；只有 banner 等白名单接口才写 WorkBuddy。
+	// 之前 CN 写成 WorkBuddy 会被渠道校验判成未授权渠道。
+	req.Header.Set("X-Product", "SaaS")
 }
 
 // injectClientIP 在 PassthroughIP 开启时把 clientIP 参数透传给上游。

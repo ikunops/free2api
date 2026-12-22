@@ -424,6 +424,27 @@ func TestReasoningContentSanitized(t *testing.T) {
 // 统一常量/抽配置）都会先红在本测试——必须走 analysis 报告 #6 的逐字节验证
 // 步骤：grep 全部出现点（表/正则/测试断言四处同查）+ 真实账号上游实测 +
 // TestSanitize 全族回归，方可同步更新本快照。
+// TestSanitizeDeepSeekHarnessProactive 首次出站前就必须改写 dsharness 身份标识，
+// 不能等 11128 返回后再降级（首次 11128 已足以让上游吊销会话）。
+func TestSanitizeDeepSeekHarnessProactive(t *testing.T) {
+	in := "You are an AI agent powered by DeepSeek Harness.\n" +
+		"You are a coding agent powered by the cn:deepseek-v4.1-flash-x0.11 model.\n" +
+		"computer-use:dsh-cua"
+	if !hasFingerprint(in) {
+		t.Fatal("dsharness system prompt should hit sanitize feature precheck")
+	}
+	out := sanitizeText(in)
+	for _, needle := range []string{"DeepSeek Harness", "dsh-cua", "powered by the cn:deepseek-"} {
+		if strings.Contains(out, needle) {
+			t.Errorf("sanitized harness prompt still contains %q: %s", needle, out)
+		}
+	}
+	if !strings.Contains(out, "computer-use:desktop-cua") {
+		t.Errorf("dsh-cua should be minimally rewritten, got %s", out)
+	}
+}
+
+// TestSanitizeLiteralByteExact 注意：新增指纹时要同步本快照（7 → 10）。
 func TestSanitizeLiteralByteExact(t *testing.T) {
 	features := []string{
 		"x-anthropic-billing-header", // header 键值段键名
@@ -433,6 +454,9 @@ func TestSanitizeLiteralByteExact(t *testing.T) {
 		"You are a coding agent running in the Codex CLI", // Codex instructions 首段（截断前缀即可命中）
 		"github.com/anthropics/",                          // 反馈句里的 Anthropic 仓库链接
 		"11128",                                           // 上游反探测：裸数字错误码
+		"DeepSeek Harness",                                // dsharness 身份/系统提示词标识
+		"dsh-cua",                                         // dsharness 内置 computer-use 标识
+		"powered by the cn:deepseek-",                     // dsharness 模型自述句前缀
 	}
 	if len(sanitizeFeatures) != len(features) {
 		t.Fatalf("sanitizeFeatures 项数=%d want %d（快照与实现不同步，见测试头注释的验证步骤）", len(sanitizeFeatures), len(features))

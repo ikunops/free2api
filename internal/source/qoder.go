@@ -254,16 +254,17 @@ func ImportQoderAs(dir, authDir string, ids []string, opt ImportOptions) (Import
 		return res, nil
 	}
 	f := Flat{
-		AccessToken:    acc.DeviceToken,
-		RefreshToken:   acc.RefreshToken,
-		ExpiresAt:      acc.ExpiresAt,
-		Domain:         qoderGatewayBase,
-		Realm:          "cn",
-		UID:            uid,
-		Nickname:       acc.Name,
-		Producer:       ProducerQoder,
-		UpstreamBase:   qoderGatewayBase,
-		QoderMachineID: acc.MachineID,
+		AccessToken:     acc.DeviceToken,
+		RefreshToken:    acc.RefreshToken,
+		ExpiresAt:       acc.ExpiresAt,
+		Domain:          qoderGatewayBase,
+		Realm:           "cn",
+		UID:             uid,
+		Nickname:        acc.Name,
+		Producer:        ProducerQoder,
+		UpstreamBase:    qoderGatewayBase,
+		QoderMachineID:  acc.MachineID,
+		CredentialOwner: opt.Owner,
 	}
 	if werr := writeFlatAtomic(dest, f); werr != nil {
 		res.Errors = append(res.Errors, uid+": "+werr.Error())
