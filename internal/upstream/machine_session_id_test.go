@@ -109,3 +109,25 @@ func TestChatHeadersCarriesMachineSessionID(t *testing.T) {
 		t.Errorf("X-Session-ID = %q, want deriveAccountStableID(u9, session)", got)
 	}
 }
+
+// TestBillingHeadersCarriesMachineSessionID billing 域（签到/余额/上报）不走 CommonHeaders，
+// 也必须带账号级设备/会话头，避免缺少官方客户端指纹被上游安全风控（11140）拦截。
+func TestBillingHeadersCarriesMachineSessionID(t *testing.T) {
+	a := &auth.Auth{AccessToken: "at", UID: "u-bill"}
+	req := mustRequest(t)
+	c := &Client{}
+	c.BillingHeaders(req, a)
+
+	if got := req.Header.Get("X-Machine-ID"); got != deriveAccountStableID("u-bill", "machine") {
+		t.Errorf("X-Machine-ID = %q, want deriveAccountStableID(u-bill, machine)", got)
+	}
+	if got := req.Header.Get("X-Session-ID"); got != deriveAccountStableID("u-bill", "session") {
+		t.Errorf("X-Session-ID = %q, want deriveAccountStableID(u-bill, session)", got)
+	}
+	if got := req.Header.Get("Authorization"); got != "Bearer at" {
+		t.Errorf("Authorization = %q, want Bearer at", got)
+	}
+	if got := req.Header.Get("X-CodeBuddy-Request"); got != "1" {
+		t.Errorf("X-CodeBuddy-Request = %q, want 1", got)
+	}
+}

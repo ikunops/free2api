@@ -2,6 +2,7 @@ package scheduler
 
 import (
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -59,6 +60,106 @@ func TestGlobalCheckinAllIncludesDisabledGlobal(t *testing.T) {
 	}
 	if st, _ := p.Status("g1"); st.Credits != 500 {
 		t.Errorf("global credits=%d want 500", st.Credits)
+	}
+}
+
+// TestGlobalCheckinSkips11140Disabled 已被上游 11140 风控封禁的 global 号不再发起签到，
+// 避免无意义请求反复触发风控；普通 disabled（如余额耗尽）仍允许签到尝试恢复。
+func TestGlobalCheckinSkips11140Disabled(t *testing.T) {
+	stub := &checkinStub{checkinBody: `{"code":0,"msg":"ok","data":{}}`, resourceRemain: 0}
+	s, p := newGlobalCheckinS(t, stub)
+	p.Add(&auth.Auth{UID: "banned", AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999,
+		Domain: "www.workbuddy.ai"})
+	p.Disable("banned", "account banned by upstream (11140 request illegal), re-login required")
+
+	out, err := s.GlobalCheckinAll()
+	if err != nil {
+		t.Fatalf("err=%v", err)
+	}
+	if len(out) != 1 || out[0].Status != CheckinSkipped {
+		t.Fatalf("out=%+v want skipped", out)
+	}
+	if !strings.Contains(out[0].Detail, "11140") {
+		t.Errorf("detail=%q want contain 11140", out[0].Detail)
+	}
+	if stub.checkinCalls.Load() != 0 {
+		t.Errorf("checkin calls=%d want 0", stub.checkinCalls.Load())
+	}
+}
+
+// TestGlobalCheckinAllChecksBorrowedGlobal 借用自 wbsplus 的 WBA/global 号必须由 F2A 签，
+// 因为 wbsplus 国际版不支持签到；CN 借用号仍由 CN 任务跳过，避免重复打上游。
+func TestGlobalCheckinAllChecksBorrowedGlobal(t *testing.T) {
+	stub := &checkinStub{checkinBody: `{"code":0,"msg":"ok","data":{}}`, resourceRemain: 88}
+	s, p := newGlobalCheckinS(t, stub)
+	ba := &auth.Auth{UID: "bg1", AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999,
+		Domain: "www.workbuddy.ai"}
+	ba.SetCredentialOwner("wb-switch")
+	p.Add(ba)
+	bc := &auth.Auth{UID: "bc1", AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999}
+	bc.SetCredentialOwner("wb-switch")
+	p.Add(bc)
+
+	out, err := s.GlobalCheckinAll()
+	if err != nil {
+		t.Fatalf("err=%v", err)
+	}
+	status := map[string]CheckinStatus{}
+	detail := map[string]string{}
+	for _, o := range out {
+		status[o.UID] = o.Status
+		detail[o.UID] = o.Detail
+	}
+	if status["bg1"] != CheckinOK {
+		t.Errorf("borrowed global=%q/%q want ok; out=%+v", status["bg1"], detail["bg1"], out)
+	}
+	if status["bc1"] != CheckinSkipped || detail["bc1"] != "cn" {
+		t.Errorf("borrowed cn=%q/%q want skipped/cn", status["bc1"], detail["bc1"])
+	}
+	if stub.checkinCalls.Load() != 1 {
+		t.Errorf("checkin calls=%d want 1（仅借用 global）", stub.checkinCalls.Load())
+	}
+	if st, _ := p.Status("bg1"); st.Credits != 88 {
+		t.Errorf("borrowed global credits=%d want 88", st.Credits)
+	}
+
+	// CN CheckinAll 仍不得碰借用号（含 global 借用号）。
+	before := stub.checkinCalls.Load()
+	out, err = s.CheckinAll()
+	if err != nil {
+		t.Fatalf("cn err=%v", err)
+	}
+	if stub.checkinCalls.Load() != before {
+		t.Errorf("CN CheckinAll called upstream for borrowed accounts: %d -> %d", before, stub.checkinCalls.Load())
+	}
+	for _, o := range out {
+		if o.Status != CheckinSkipped {
+			t.Errorf("CN CheckinAll borrowed %s=%q want skipped", o.UID, o.Status)
+		}
+	}
+}
+
+// TestCheckinOneDispatchesGlobal global 号手动签到走 global 模式；借用 global 也放行。
+func TestCheckinOneDispatchesGlobal(t *testing.T) {
+	stub := &checkinStub{checkinBody: `{"code":0,"msg":"ok","data":{}}`, resourceRemain: 66}
+	s, p := newGlobalCheckinS(t, stub)
+	ga := &auth.Auth{UID: "g1", AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999,
+		Domain: "www.workbuddy.ai"}
+	ga.SetCredentialOwner("wb-switch")
+	p.Add(ga)
+
+	out, err := s.CheckinOne("g1")
+	if err != nil {
+		t.Fatalf("err=%v", err)
+	}
+	if out.Status != CheckinOK {
+		t.Errorf("status=%q/%q want ok", out.Status, out.Detail)
+	}
+	if stub.checkinCalls.Load() != 1 {
+		t.Errorf("checkin calls=%d want 1", stub.checkinCalls.Load())
+	}
+	if st, _ := p.Status("g1"); st.Credits != 66 {
+		t.Errorf("credits=%d want 66", st.Credits)
 	}
 }
 

@@ -429,12 +429,12 @@ func TestReasoningContentSanitized(t *testing.T) {
 func TestSanitizeDeepSeekHarnessProactive(t *testing.T) {
 	in := "You are an AI agent powered by DeepSeek Harness.\n" +
 		"You are a coding agent powered by the cn:deepseek-v4.1-flash-x0.11 model.\n" +
-		"computer-use:dsh-cua"
+		"computer-use:dsh-cua\nwindow.__DSH_BOOT__"
 	if !hasFingerprint(in) {
 		t.Fatal("dsharness system prompt should hit sanitize feature precheck")
 	}
 	out := sanitizeText(in)
-	for _, needle := range []string{"DeepSeek Harness", "dsh-cua", "powered by the cn:deepseek-"} {
+	for _, needle := range []string{"DeepSeek Harness", "dsh-cua", "powered by the cn:deepseek-", "DSH"} {
 		if strings.Contains(out, needle) {
 			t.Errorf("sanitized harness prompt still contains %q: %s", needle, out)
 		}
@@ -444,7 +444,113 @@ func TestSanitizeDeepSeekHarnessProactive(t *testing.T) {
 	}
 }
 
-// TestSanitizeLiteralByteExact 注意：新增指纹时要同步本快照（7 → 10）。
+// TestHarnessRequestStructuralSanitize 验证 Harness 请求不仅替换文本，还会：
+//  1. 删除 system/developer 里的身份声明句，同时保留指令句；
+//  2. 递归剥离 tools 的 description/title 元数据；
+//  3. 保留工具名与参数 schema，保证模型仍能发起调用。
+func TestHarnessRequestStructuralSanitize(t *testing.T) {
+	body := []byte(`{
+		"model":"cn:deepseek-v4.1-flash-x0.11",
+		"messages":[
+			{"role":"system","content":"You are an AI agent powered by DeepSeek Harness.\nYou are a coding agent powered by the cn:deepseek-v4.1-flash-x0.11 model. You help the user customize DeepSeek Harness itself.\nYou are required to follow repository guidance.\nAlways inspect files before editing."},
+			{"role":"developer","content":"You are DeepSeek Harness, an AI coding agent.\nKeep answers concise."},
+			{"role":"user","content":"please help"}
+		],
+		"tools":[{"type":"function","function":{
+			"name":"cua_run_code",
+			"description":"DeepSeek Harness computer use tool",
+			"title":"CUA runner",
+			"parameters":{"type":"object","properties":{
+				"code":{"type":"string","description":"code to run"}
+			}}
+		}}]
+	}`)
+	out := PrepareBodyOpt(body, true)
+	var obj map[string]any
+	if err := json.Unmarshal(out, &obj); err != nil {
+		t.Fatal(err)
+	}
+	msgs := obj["messages"].([]any)
+	sys, _ := msgs[0].(map[string]any)["content"].(string)
+	for _, needle := range []string{
+		"You are an AI agent",
+		"powered by the cn:deepseek-",
+		"DeepSeek Harness",
+		"1-flash-x0.11 model.",
+	} {
+		if strings.Contains(sys, needle) {
+			t.Errorf("harness identity remains in system message: %q", sys)
+		}
+	}
+	for _, needle := range []string{
+		"You are required to follow repository guidance.",
+		"Always inspect files before editing.",
+	} {
+		if !strings.Contains(sys, needle) {
+			t.Errorf("instruction dropped from system message: %q", sys)
+		}
+	}
+	dev, _ := msgs[1].(map[string]any)["content"].(string)
+	if strings.Contains(dev, "DeepSeek Harness") || strings.Contains(dev, "You are") {
+		t.Errorf("developer identity remains: %q", dev)
+	}
+	if !strings.Contains(dev, "Keep answers concise.") {
+		t.Errorf("developer instruction dropped: %q", dev)
+	}
+	user, _ := msgs[2].(map[string]any)["content"].(string)
+	if user != "please help" {
+		t.Errorf("user message altered: %q", user)
+	}
+
+	fn := obj["tools"].([]any)[0].(map[string]any)["function"].(map[string]any)
+	if fn["name"] != "cua_run_code" {
+		t.Errorf("tool name changed: %v", fn["name"])
+	}
+	if _, ok := fn["description"]; ok {
+		t.Errorf("tool description not stripped: %v", fn)
+	}
+	if _, ok := fn["title"]; ok {
+		t.Errorf("tool title not stripped: %v", fn)
+	}
+	props := fn["parameters"].(map[string]any)["properties"].(map[string]any)
+	code := props["code"].(map[string]any)
+	if _, ok := code["description"]; ok {
+		t.Errorf("parameter description not stripped: %v", code)
+	}
+	if code["type"] != "string" {
+		t.Errorf("parameter schema altered: %v", code)
+	}
+}
+
+// TestNonHarnessToolsKeepDescription 普通客户端请求仍保留工具描述，避免影响工具调用质量。
+func TestNonHarnessToolsKeepDescription(t *testing.T) {
+	body := []byte(`{
+		"model":"glm-5.2",
+		"messages":[{"role":"user","content":"list files"}],
+		"tools":[{"type":"function","function":{
+			"name":"Bash",
+			"description":"Run shell commands safely",
+			"parameters":{"type":"object","properties":{
+				"command":{"type":"string","description":"command line"}
+			}}
+		}}]
+	}`)
+	out := PrepareBodyOpt(body, true)
+	var obj map[string]any
+	if err := json.Unmarshal(out, &obj); err != nil {
+		t.Fatal(err)
+	}
+	fn := obj["tools"].([]any)[0].(map[string]any)["function"].(map[string]any)
+	if fn["description"] != "Run shell commands safely" {
+		t.Errorf("normal tool description was modified: %v", fn["description"])
+	}
+	props := fn["parameters"].(map[string]any)["properties"].(map[string]any)
+	if props["command"].(map[string]any)["description"] != "command line" {
+		t.Errorf("normal parameter description was modified: %v", props["command"])
+	}
+}
+
+// SanitizeLiteralByteExact 注意：新增指纹时要同步本快照（7 → 10）。
 func TestSanitizeLiteralByteExact(t *testing.T) {
 	features := []string{
 		"x-anthropic-billing-header", // header 键值段键名

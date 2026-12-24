@@ -26,11 +26,11 @@ type Config struct {
 	// ShouldRefresh 该账号是否允许本实例刷新 token（nil = 全部允许）。
 	// 由 gateway 注入：账本里有该号（owner=external）时返回 false，
 	// 避免与 wb-switch 各刷一次、互相作废 refresh_token（详见 server/owner.go）。
-	ShouldRefresh    func(uid string) bool
+	ShouldRefresh func(uid string) bool
 	// CommitRefresh 刷新成功后把新 token 提交到账号级单写者控制面（校验 owner/epoch/used RT）。
 	// 返回 false = 在途期间归属已被接管：旧 Writer 的结果必须丢弃、不得写回。
-	CommitRefresh func(uid, usedRT, newAT, newRT string, exp int64) bool
-	Upstream      *upstream.Client
+	CommitRefresh    func(uid, usedRT, newAT, newRT string, exp int64) bool
+	Upstream         *upstream.Client
 	CheckinHours     []int // 默认 [9, 21]
 	TravelHours      []int // 默认 [9,21]：一趟派出 + 一趟领奖闭环
 	ActivityHours    []int // 默认 [10]
@@ -430,13 +430,18 @@ func (s *Scheduler) checkinAll(mode checkinRealmMode) ([]CheckinOutcome, error) 
 	out := make([]CheckinOutcome, 0, len(statuses))
 	var okN, alreadyN, failN, skipN int
 	for _, st := range statuses {
-		// 借用凭证由外部软件（wbsplus）负责自动签到，定时全量任务不重复打；
+		// 借用凭证由外部软件（wbsplus）负责自动签到，CN 定时全量任务不重复打；
 		// 手动 CheckinOne 仍可单独触发。
-		if a := s.cfg.Pool.AuthByUID(st.UID); a != nil && a.IsBorrowed() {
-			oc := CheckinOutcome{UID: st.UID, Nickname: st.Nickname, Status: CheckinSkipped, Detail: "borrowed credential: 由 wbsplus 自动签到"}
-			skipN++
-			out = append(out, oc)
-			continue
+		// WBA/global 例外：wbsplus 明确不支持国际版签到（supports_checkin=false），
+		// 若 F2A 也跳过会导致两端都不签，因此 global 任务允许借用号走 daily-checkin
+		// （仍受 ownership/refresh_owner 约束，不会抢刷新）。
+		if mode == checkinModeCN {
+			if a := s.cfg.Pool.AuthByUID(st.UID); a != nil && a.IsBorrowed() {
+				oc := CheckinOutcome{UID: st.UID, Nickname: st.Nickname, Status: CheckinSkipped, Detail: "borrowed credential: 由 wbsplus 自动签到"}
+				skipN++
+				out = append(out, oc)
+				continue
+			}
 		}
 		oc := s.checkinOneMode(st, mode)
 		// 计数统一由最终状态推导（与旧逻辑等价：refresh 失败/资源查询失败都会被
@@ -463,9 +468,9 @@ func (s *Scheduler) checkinAll(mode checkinRealmMode) ([]CheckinOutcome, error) 
 	return out, nil
 }
 
-// CheckinOne 手动给单个 CN 账号签到（管理页「立即签到」/ POST /admin/accounts/{uid}/checkin）。
-// 与 CN 全量签到同口径（相同的 producer/global 门控、refresh 所有权、失败计数语义），
-// 只处理这一个号；与全量签到撞车时返回 ErrBusy。WBA 账号走独立的 GlobalCheckinAll 定时任务。
+// CheckinOne 手动给单个账号签到（管理页「立即签到」/ POST /admin/accounts/{uid}/checkin）。
+// 与对应 realm 的全量签到同口径：CN 号走 CN 门控，WBA/global 号走 global 门控；
+// 与全量签到撞车时返回 ErrBusy。
 func (s *Scheduler) CheckinOne(uid string) (CheckinOutcome, error) {
 	if !s.checkinMu.TryLock() {
 		return CheckinOutcome{}, ErrBusy
@@ -473,7 +478,11 @@ func (s *Scheduler) CheckinOne(uid string) (CheckinOutcome, error) {
 	defer s.checkinMu.Unlock()
 	for _, st := range s.cfg.Pool.List() {
 		if st.UID == uid {
-			return s.checkinOne(st), nil
+			mode := checkinModeCN
+			if a := s.cfg.Pool.AuthByUID(uid); a != nil && a.IsGlobal() {
+				mode = checkinModeGlobal
+			}
+			return s.checkinOneMode(st, mode), nil
 		}
 	}
 	return CheckinOutcome{}, fmt.Errorf("account not found: %s", uid)
@@ -502,6 +511,12 @@ func (s *Scheduler) checkinOneMode(st pool.Status, mode checkinRealmMode) Checki
 	// Disabled=true 的可用凭证账号，但 credential_invalid 是另一维，必须跳过。
 	if st.CredentialInvalid {
 		oc.Status, oc.Detail = CheckinSkipped, "credential invalid"
+		return oc
+	}
+	// 已被上游 11140 风控封禁的账号（即便不是 credential_invalid）不再打签到：
+	// 既不会成功，也会继续往风控计数器上加次数（与 autosync 对 11140 禁探测同口径）。
+	if st.Disabled && strings.Contains(strings.ToLower(st.DisabledReason), "11140") {
+		oc.Status, oc.Detail = CheckinSkipped, "disabled: upstream 11140"
 		return oc
 	}
 	// producer 门控：非 WorkBuddy 号（zcode/opencode/kilo/qoder）没有签到体系，

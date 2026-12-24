@@ -8,6 +8,7 @@ package upstream
 import (
 	"regexp"
 	"strings"
+	"unicode"
 )
 
 // sanitizeFeatures 特征预检：任一命中才进入净化（strings.Contains 快速路径，
@@ -84,11 +85,274 @@ var sanitizeRewrites = [][2]string{
 	},
 }
 
-// sanitizeHarnessRe / sanitizeHarnessModelRe：DeepSeek Harness 的前置最小改写。
+// DeepSeek Harness 的前置最小改写。
 // 只改客户端身份标识与模型自述模板，不删除工具定义/任务上下文，尽量保留能力。
 var sanitizeHarnessRe = regexp.MustCompile(`(?i)DeepSeek\s+Harness`)
 var sanitizeHarnessModelRe = regexp.MustCompile(`(?i)You are a coding agent powered by the cn:deepseek-[A-Za-z0-9._-]+ model\.?`)
 var sanitizeHarnessAgentRe = regexp.MustCompile(`(?i)You are an AI agent powered by DeepSeek\s+Harness\.?`)
+var sanitizeDSHRe = regexp.MustCompile(`(?i)(^|[^a-z0-9])dsh([^a-z0-9]|$)`)
+
+// Harness 请求还需要结构性清洗，而不是只替换几个已知字符串：
+//   - system/developer 中的身份声明句（「You are ... DeepSeek/agent/model」）整句去掉；
+//   - tools 定义里递归去掉 description/title 元数据（与 wbsplus 反代 strip_tool_metadata 同口径）。
+// 只在请求命中 Harness 特征时启用，避免影响其它客户端的工具描述质量。
+var (
+	harnessMarkerNeedles = []string{
+		"deepseek harness",
+		"dsharness",
+		"dsh-cua",
+		"cua_run_code",
+		"cordis_inspect",
+	}
+	harnessIdentityDeclRe = regexp.MustCompile(`(?i)^(?:you\s+are\b|your\s+(?:designated\s+)?identity\b|you\s+have\s+been\s+invoked\b|you\s+are\s+powered\s+by\b|你(?:是|的身份是|的角色是|由)|您(?:是|的身份是|的角色是|由))`)
+	harnessIdentityTermRe = regexp.MustCompile(`(?i)\b(?:deepseek|harness|dsh|cua|zcode|codex|claude(?:\s+code)?|codebuddy|workbuddy|opencode|sisyphus|anthropic|openai|chatgpt|gemini|qwen|kimi|glm|gpt|ai|llm|assistant|agent|model)\b|人工智能|智能助手|编程助手|编码助手|语言模型|智能体`)
+	harnessObligationRe   = regexp.MustCompile(`(?i)^you\s+are\s+(?:required|expected|allowed|not\s+allowed|forbidden|responsible|operating|working|running|using|to)\b`)
+	harnessPrefixRe       = regexp.MustCompile(`^\s*(?:[-*]\s+|#{1,6}\s+)?`)
+)
+
+// looksLikeHarnessRequest 判断请求是否带有 DeepSeek Harness 特征。
+func looksLikeHarnessRequest(obj map[string]any) bool {
+	for _, key := range []string{"messages", "tools", "functions"} {
+		if v, ok := obj[key]; ok && containsHarnessMarker(v) {
+			return true
+		}
+	}
+	return false
+}
+
+func containsHarnessMarker(v any) bool {
+	switch x := v.(type) {
+	case string:
+		lower := strings.ToLower(x)
+		for _, needle := range harnessMarkerNeedles {
+			if strings.Contains(lower, needle) {
+				return true
+			}
+		}
+	case map[string]any:
+		for _, item := range x {
+			if containsHarnessMarker(item) {
+				return true
+			}
+		}
+	case []any:
+		for _, item := range x {
+			if containsHarnessMarker(item) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// filterSystemIdentityMessages 删除 system/developer 消息中的身份声明句。
+// 与 wbsplus system_identity.py 同口径：只删「you are ... + 客户端/模型/agent」类声明，
+// 保留指令句、后续说明和 user/assistant/tool 消息。
+func filterSystemIdentityMessages(messages []any) ([]any, bool) {
+	out := make([]any, 0, len(messages))
+	changed := false
+	for _, raw := range messages {
+		m, ok := raw.(map[string]any)
+		if !ok {
+			out = append(out, raw)
+			continue
+		}
+		role, _ := m["role"].(string)
+		role = strings.ToLower(strings.TrimSpace(role))
+		if role != "system" && role != "developer" {
+			out = append(out, raw)
+			continue
+		}
+		content, ok := m["content"]
+		if !ok {
+			out = append(out, raw)
+			continue
+		}
+		switch c := content.(type) {
+		case string:
+			filtered := filterSystemIdentityText(c)
+			if filtered != c {
+				changed = true
+				if strings.TrimSpace(filtered) == "" {
+					continue
+				}
+				m["content"] = filtered
+			}
+		case []any:
+			blocks := make([]any, 0, len(c))
+			blockChanged := false
+			hasText := false
+			for _, rawBlock := range c {
+				blk, ok := rawBlock.(map[string]any)
+				if !ok {
+					blocks = append(blocks, rawBlock)
+					continue
+				}
+				typ, _ := blk["type"].(string)
+				if typ == "text" || typ == "input_text" || typ == "output_text" {
+					hasText = true
+					if text, ok := blk["text"].(string); ok {
+						filtered := filterSystemIdentityText(text)
+						if filtered != text {
+							blockChanged = true
+							if strings.TrimSpace(filtered) == "" {
+								continue
+							}
+							blk["text"] = filtered
+						}
+					}
+				}
+				blocks = append(blocks, blk)
+			}
+			if blockChanged {
+				changed = true
+				if hasText && len(blocks) == 0 {
+					continue
+				}
+				m["content"] = blocks
+			}
+		}
+		out = append(out, raw)
+	}
+	return out, changed
+}
+
+func filterSystemIdentityText(text string) string {
+	if text == "" {
+		return text
+	}
+	lines := strings.SplitAfter(text, "\n")
+	var b strings.Builder
+	for _, line := range lines {
+		kept := filterSystemIdentityLine(line)
+		if kept != "" {
+			b.WriteString(kept)
+		}
+	}
+	return strings.TrimSpace(b.String())
+}
+
+func filterSystemIdentityLine(line string) string {
+	if line == "" {
+		return ""
+	}
+	body := line
+	ending := ""
+	if strings.HasSuffix(body, "\r\n") {
+		ending, body = "\r\n", strings.TrimSuffix(body, "\r\n")
+	} else if strings.HasSuffix(body, "\n") {
+		ending, body = "\n", strings.TrimSuffix(body, "\n")
+	}
+	candidate := harnessPrefixRe.ReplaceAllString(body, "")
+	pieces := splitIdentitySentences(candidate)
+	var kept strings.Builder
+	removed := false
+	for _, piece := range pieces {
+		clean := strings.TrimSpace(piece)
+		if clean != "" && isIdentityDeclaration(clean) {
+			removed = true
+			continue
+		}
+		kept.WriteString(piece)
+	}
+	if !removed {
+		return line
+	}
+	out := strings.TrimLeftFunc(kept.String(), unicode.IsSpace)
+	if strings.TrimSpace(out) == "" {
+		return ""
+	}
+	return out + ending
+}
+
+func isIdentityDeclaration(clean string) bool {
+	if !harnessIdentityDeclRe.MatchString(clean) {
+		return false
+	}
+	if harnessObligationRe.MatchString(clean) {
+		return false
+	}
+	return harnessIdentityTermRe.MatchString(clean)
+}
+
+// splitIdentitySentences 按「句末标点 + 空白/结尾」切句；模型名里的 v4.1 这类点不切。
+func splitIdentitySentences(s string) []string {
+	rs := []rune(s)
+	out := make([]string, 0, 4)
+	start := 0
+	for i := 0; i < len(rs); i++ {
+		r := rs[i]
+		if r != '.' && r != '!' && r != '?' && r != '。' && r != '！' && r != '？' {
+			continue
+		}
+		if i+1 < len(rs) && !unicode.IsSpace(rs[i+1]) {
+			continue
+		}
+		end := i + 1
+		for end < len(rs) && unicode.IsSpace(rs[end]) {
+			end++
+		}
+		out = append(out, string(rs[start:end]))
+		start = end
+		i = end - 1
+	}
+	if start < len(rs) {
+		out = append(out, string(rs[start:]))
+	}
+	return out
+}
+
+// sanitizeToolSchemas 净化 tools/functions 定义。
+// stripMetadata=true（Harness 请求）时递归删除 description/title（wbsplus 反代同款）；
+// 其它请求仅对描述文本做既有指纹替换，保留工具描述，避免影响正常客户端的工具使用。
+func sanitizeToolSchemas(obj map[string]any, stripMetadata bool) bool {
+	changed := false
+	for _, key := range []string{"tools", "functions"} {
+		if v, ok := obj[key]; ok && v != nil {
+			if sanitizeToolSchemaNode(v, stripMetadata) {
+				changed = true
+			}
+		}
+	}
+	return changed
+}
+
+func sanitizeToolSchemaNode(v any, stripMetadata bool) bool {
+	switch x := v.(type) {
+	case map[string]any:
+		changed := false
+		for k, item := range x {
+			switch strings.ToLower(k) {
+			case "description", "title":
+				if stripMetadata {
+					delete(x, k)
+					changed = true
+					continue
+				}
+				if s, ok := item.(string); ok {
+					if ns := sanitizeText(s); ns != s {
+						x[k] = ns
+						changed = true
+					}
+					continue
+				}
+			}
+			if sanitizeToolSchemaNode(item, stripMetadata) {
+				changed = true
+			}
+		}
+		return changed
+	case []any:
+		changed := false
+		for _, item := range x {
+			if sanitizeToolSchemaNode(item, stripMetadata) {
+				changed = true
+			}
+		}
+		return changed
+	}
+	return false
+}
 
 // sanitizeText 单段文本净化：预检不中 → 返回原串（零分配）。
 func sanitizeText(text string) string {
@@ -101,8 +365,9 @@ func sanitizeText(text string) string {
 	// DeepSeek Harness 身份句 → 中性描述（保留"是编码/桌面代理"的语义，去掉被拦截的框架商标识）。
 	text = sanitizeHarnessAgentRe.ReplaceAllString(text, "You are an AI assistant running in a desktop workspace.")
 	text = sanitizeHarnessModelRe.ReplaceAllString(text, "You are a coding assistant running in a desktop workspace.")
-	text = sanitizeHarnessRe.ReplaceAllString(text, "DS Harness")
+	text = sanitizeHarnessRe.ReplaceAllString(text, "the desktop workspace")
 	text = strings.ReplaceAll(text, "dsh-cua", "desktop-cua")
+	text = sanitizeDSHRe.ReplaceAllString(text, "${1}DS${2}")
 	text = sanitizeHarnessModelRe.ReplaceAllString(text, "You are a coding assistant running in a desktop workspace.")
 	if sanitizeHdrRe.MatchString(text) {
 		text = sanitizeHdrRe.ReplaceAllString(text, "")

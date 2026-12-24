@@ -85,9 +85,16 @@ func PrepareBodyOptWithEffortsAndDefault(src []byte, sanitize bool, efforts map[
 	// （requiresReasoningContentOnAssistantMessages，见 thinking.go）。
 	backfillReasoningContent(obj)
 	if sanitize {
+		harnessRequest := looksLikeHarnessRequest(obj)
 		if msgs, ok := obj["messages"].([]any); ok {
 			sanitizeMessages(msgs)
+			if harnessRequest {
+				if filtered, changed := filterSystemIdentityMessages(msgs); changed {
+					obj["messages"] = filtered
+				}
+			}
 		}
+		sanitizeToolSchemas(obj, harnessRequest)
 	}
 	out, err := json.Marshal(obj)
 	if err != nil {

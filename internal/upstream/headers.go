@@ -435,6 +435,10 @@ func (c *Client) BillingHeaders(req *http.Request, a *auth.Auth) {
 	if d := a.DomainValue(); d != "" {
 		req.Header.Set("X-Domain", d)
 	}
+	// 账号级设备/会话头：billing 域不走 CommonHeaders，必须在这里补齐
+	// X-Machine-ID / X-Session-ID，否则签到/余额请求缺少官方客户端设备指纹，
+	// 容易被上游按异常客户端触发 11140 安全拦截。
+	c.injectAccountStableHeaders(req, a)
 	// 设备风控头：billing 域（report/travel/balance/checkin）同样注入（见 resolveDeviceToken）。
 	c.injectDeviceToken(req, a)
 }
