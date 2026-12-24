@@ -860,8 +860,8 @@ type MetricsSnapshot struct {
 	// 「现在跑多快」只能由短窗口回答；页面拿它做实时展示。
 	Live liveRate `json:"live"`
 
-	// LiveModels 此刻在跑的模型 -> 在飞请求数（与 /status.live_models 同源）。
-	// 放进快照的理由：桌面悬浮窗只连一条 SSE 就能拿到「在飞 + 速率 + 累计」三样，
+	// LiveModels 此刻在跑的模型 -> 实时请求数（与 /status.live_models 同源）。
+	// 放进快照的理由：桌面悬浮窗只连一条 SSE 就能拿到「实时 + 速率 + 累计」三样，
 	// 不必为了「正在跑什么」再开一路 2s 轮询 /status（那是几百 KB 的账号全量）。
 	// 零值时省略，避免每帧多带一个空对象。
 	LiveModels map[string]int `json:"live_models,omitempty"`

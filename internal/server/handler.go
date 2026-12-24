@@ -538,7 +538,7 @@ func (h *Handler) status(w http.ResponseWriter, r *http.Request) {
 		},
 		"sticky_sessions": sticky,
 		"redis_mode":      redisMode,
-		// live_models：此刻正在跑的模型 → 在飞请求数（零值时省略）。
+		// live_models：此刻正在跑的模型 → 实时请求数（零值时省略）。
 		// 概览「正在发生」区块问的是「现在在跑什么」，而 accounts[].in_flight
 		// 只答「哪个号在忙」——两者不是一回事，故单列一个按模型维度的计数。
 		"live_models": globalLiveModels.snapshot(),

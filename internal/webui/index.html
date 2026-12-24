@@ -222,7 +222,7 @@ h2{font-size:16px;font-weight:650;margin:0 0 3px}
 
 /* ---------- 正在发生（实时活跃态） ---------- */
 /* 概览顶部这块和下面的累计卡是两种东西：累计是「一共多少」，这里是「此刻在干嘛」。
-   它的数字是真正连续的（在飞请求、当前模型、实时速度），不参与区间累计口径。 */
+   它的数字是真正连续的（实时请求、当前模型、实时速度），不参与区间累计口径。 */
 /* 实时带：5 个指标。这里用 flex+wrap 而不是「固定列数的 grid + 容器铺底色」——
    5 个格子在 3 列 / 2 列时凑不满整行，grid 会让空位露出容器底色、变成一个灰块
    （实测：3 列时空位在右下角，看着像内容缺失）。flex 的 flex-grow 让最后一行的
@@ -1749,7 +1749,7 @@ function viewOverview(){
   var cn = realm.cn || {}, gl = realm.global || {};
   var inFlight = 0;
   ((st && st.accounts) || []).forEach(function(a){ inFlight += (a.in_flight || 0); });
-  // 正在跑的模型：后端 /status.live_models（按模型维度的在飞计数）。
+  // 正在跑的模型：后端 /status.live_models（按模型维度的实时请求计数）。
   // 不用 accounts[].in_flight 反推——那个只说「哪个号在忙」，没有模型信息。
   var hotModels = (st && st.live_models) || {};
   var live = (s && s.live) || {};
@@ -1765,15 +1765,15 @@ function viewOverview(){
     ovKpi(rn + " Tokens", tkHtml(t.total_tokens, s && s.partial_days),
       (s && s.partial_days) ? ("下限：" + s.partial_days + " 天缺输入 token · 缓存命中率 " + fmtPct(t.cache_hit_rate))
         : ("缓存命中率 " + fmtPct(t.cache_hit_rate)), "ov.tokens", "cum") +
-    ovKpi("平均延迟", fmtDur(t.avg_latency_ms), "首字 " + fmtDur(t.avg_ttfb_ms) + " · 在飞 " + fmtInt(inFlight), "ov.latency", "avg") +
+    ovKpi("平均延迟", fmtDur(t.avg_latency_ms), "首字 " + fmtDur(t.avg_ttfb_ms) + " · 实时 " + fmtInt(inFlight), "ov.latency", "avg") +
     '</div>';
   // 「正在发生」：与上面那排累计卡是两种东西。累计卡答「一共多少」（区间口径、
-  // 该迟钝就迟钝）；这块答「此刻在干嘛」——在飞请求、正在跑的模型、最近 60 秒的
+  // 该迟钝就迟钝）；这块答「此刻在干嘛」——实时请求、正在跑的模型、最近 60 秒的
   // 速度。放在累计之上是因为它是概览真正实时的那部分。
   html += '<div class="row" style="margin-bottom:10px;align-items:center">' +
     statsRangeSeg() + statsLiveTag() + '</div>' +
     '<div class="livebar' + (inFlight > 0 ? ' on' : '') + '" data-live-bar="1">' +
-    lbCell("lv.inflight", "在飞请求", fmtInt(inFlight), inFlight > 0 ? (inFlight + " 个正在跑") : "当前空闲") +
+    lbCell("lv.inflight", "实时请求", fmtInt(inFlight), inFlight > 0 ? (inFlight + " 个正在跑") : "当前空闲") +
     lbCell("lv.model", "正在跑", hotText, hotList.length === 1 ? "1 个模型" : (hotList.length ? hotList.length + " 个模型" : "没有请求在跑")) +
     lbCell("lv.rate_tps", "实时速度", (live.tokens_per_sec ? Number(live.tokens_per_sec).toFixed(1) : "—"),
       live.tokens_per_sec ? "tok/s · 生成阶段" : "最近 " + winSec + "s 无输出") +
@@ -2301,7 +2301,7 @@ function failTitle(a){
   parts.push("成功 " + (a.success_count || 0) + " 次");
   parts.push("连续失败 " + (a.consecutive_fails || 0) + " 次");
   if (a.breaker_fails) parts.push("熔断累计失败 " + a.breaker_fails + " 次");
-  if (a.in_flight) parts.push("在飞 " + a.in_flight);
+  if (a.in_flight) parts.push("实时 " + a.in_flight);
   return parts.join(" · ");
 }
 function acctState(a){
@@ -4259,7 +4259,7 @@ function refreshLiveNumbers(oldStats, newStats){
   });
 }
 /* registerLiveNumbers 登记「会变的数字」到 DOM 元素上。
-   口径：所有挂了 data-live 且当前值是纯数字的节点（累计量、速率、在飞数）。
+   口径：所有挂了 data-live 且当前值是纯数字的节点（累计量、速率、实时请求数）。
    只登记数值节点——带标签的（「3 个模型」「1 个模型」）与时间不做补间。
    key 沿用 data-live 自己的 key，refreshLiveNumbers 用同一套 liveValue 算值，
    所以不存在「渲染处与动画处各写一份取值逻辑」的漂移。 */
@@ -4549,8 +4549,8 @@ function viewRuntime(){
   });
   html += '<div class="grid4">' +
     statBox("粘性会话", fmtInt(sticky), "同会话固定打同一个号") +
-    statBox("在飞请求", fmtInt(inFlight), "全池当前占用") +
-    statBox("并发占满", fmtInt(inFull), inFull ? "有账号已达在飞上限" : "未触顶") +
+    statBox("实时请求", fmtInt(inFlight), "全池当前占用") +
+    statBox("并发占满", fmtInt(inFull), inFull ? "有账号已达实时上限" : "未触顶") +
     statBox("会话存储", redisMode === "noop" ? "进程内存" : redisMode, redisMode === "noop" ? "未配 Upstash，重启即失效" : "Upstash Redis") +
     '</div>';
   html += '<div class="grid4">' +
@@ -4635,7 +4635,7 @@ function viewHelp(){
     '<div class="note">' +
     '<b><span class="link" data-goto="overview">概览</span></b>：一眼看总量、可用、来源分布、按客户端分组。<br>' +
     '<b><span class="link" data-goto="stats">请求统计</span></b>：按「今天 / 近 7 天 / 近 30 天 / 全部」看请求量、成功率、延迟、token、缓存命中，并给出活跃热力图、按来源、按模型三张表。逐日历史落 data/stats.json，跨重启保留。<br>' +
-    '<b><span class="link" data-goto="runtime">运行态</span></b>：粘性会话、在飞并发、熔断/连败计数、定时任务开关、模型死信台账。' +
+    '<b><span class="link" data-goto="runtime">运行态</span></b>：粘性会话、实时并发、熔断/连败计数、定时任务开关、模型死信台账。' +
     '定时任务的开关在这里一键切换（写回 config.json，重启生效）。' +
     '</div>');
   html += card("整体迁移到另一台机器", "",
@@ -4918,7 +4918,7 @@ function liveValue(key, snap){
   case "ov.latency.n":
     var infl = 0;
     ((st && st.accounts) || []).forEach(function(a){ infl += (a.in_flight || 0); });
-    return { text: "首字 " + fmtDur(t.avg_ttfb_ms) + " · 在飞 " + fmtInt(infl), html: true };
+    return { text: "首字 " + fmtDur(t.avg_ttfb_ms) + " · 实时 " + fmtInt(infl), html: true };
 
   /* --- 「正在发生」（概览顶部实时条） --- */
   case "lv.inflight": {
@@ -5449,7 +5449,7 @@ function growthCard(){
     summary + (rows ? rows : '<div class="empty">没有需要处理的账号</div>'), extra);
 }
 /* loadRuntime 拉运行态页需要的三份数据：定时任务、死信台账、以及最新的 /status
-   （粘性/在飞等字段在 status 里）。三份并行，任一失败不拖累其余。 */
+   （粘性/实时等字段在 status 里）。三份并行，任一失败不拖累其余。 */
 async function loadRuntime(){
   var jobs = [
     api("/admin/schedule").then(function(r){ S.schedule = r; }, function(){ S.schedule = null; }),
@@ -6885,7 +6885,7 @@ document.addEventListener("click", function(ev){
   // 成长任务：外部客户端完成任务时，面板不能等用户手动点扫描。仅运行态页可见时
   // 20 秒静默校准一次；有写操作/扫描进行中时跳过，避免叠请求。
   setInterval(function(){ growthPoll(); }, 20000);
-  // 概览页的「正在发生」需要知道此刻有几个请求在飞、跑的是哪个模型，而这两个只
+  // 概览页的「正在发生」需要知道此刻有几个实时请求、跑的是哪个模型，而这两个只
   // 在 /status 里（accounts[].in_flight / live_models）——跟 SSE 的统计线无关。
   // 30s 太粗：跑一个 5 秒的请求，整条实时条全程显示「空闲」。概览页单独 2s 拉一次，
   // 且走局部更新不重画（patchLive 里已处理），所以不打断视野。

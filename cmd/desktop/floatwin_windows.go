@@ -43,7 +43,7 @@ import (
 
 // 设置页里可逐项开关的显示内容。
 const (
-	floatItemInFlight = "inflight" // 在飞请求数 + 当前模型
+	floatItemInFlight = "inflight" // 实时请求数 + 当前模型
 	floatItemRate     = "rate"     // 实时 token 速度
 	floatItemRequests = "requests" // 区间请求数
 	floatItemTokens   = "tokens"   // 区间 token 总量
@@ -55,7 +55,7 @@ const (
 // floatItemDef 供前端渲染开关列表（后端定死枚举，避免前端硬编码另一份）。
 func floatItemDef() []map[string]string {
 	return []map[string]string{
-		{"ID": floatItemInFlight, "Name": "在飞请求", "Hint": "正在跑的请求数与此刻跑的模型"},
+		{"ID": floatItemInFlight, "Name": "实时请求", "Hint": "正在跑的请求数与此刻跑的模型"},
 		{"ID": floatItemRate, "Name": "Token 速度", "Hint": "短窗口滚动速率，这一行是真实时值"},
 		{"ID": floatItemRequests, "Name": "区间请求数", "Hint": "跟随这里选的区间（今天 / 近 7 天 / 近 30 天 / 全部）"},
 		{"ID": floatItemTokens, "Name": "区间 Token", "Hint": "同上区间的 token 总量"},
@@ -1261,7 +1261,7 @@ func (f *floatWin) render(s float64) ([]byte, int32, int32) {
 
 	pal := paletteFor(cfg.Theme)
 	sc := func(v float64) int32 { return int32(v*s + 0.5) }
-	// 呼吸点：只有真有请求在飞时才呼吸。空闲时钉在暗档不闪——否则会出现
+	// 呼吸点：只有真有实时请求时才呼吸。空闲时钉在暗档不闪——否则会出现
 	//「明明没在跑、亮点却一直闪」，那正是用户被看门狗闪到过的原因。
 	pulse := 0.55
 	if len(snap.LiveModels) > 0 {
@@ -1397,7 +1397,7 @@ func (f *floatWin) probeRows() []floatRow {
 	return f.layout(paletteFor(cfg.Theme), floatSnapshot{}, snapOK, 0.55, 0)
 }
 
-// dotColor 呼吸点的颜色：空闲 = 暗档固定；在飞 = 主色按 phase 明暗呼吸。
+// dotColor 呼吸点的颜色：空闲 = 暗档固定；实时 = 主色按 phase 明暗呼吸。
 func (f *floatWin) dotColor(pal floatPalette, snap floatSnapshot, pulse float64, phase float64) [3]uint8 {
 	_ = phase
 	if len(snap.LiveModels) == 0 {
@@ -1762,7 +1762,7 @@ func (f *floatWin) headlineText(snap floatSnapshot, ok bool) string {
 func (f *floatWin) inflightLine(snap floatSnapshot) string {
 	models := snap.LiveModels
 	if len(models) == 0 {
-		return "空闲 · 0 在飞"
+		return "空闲 · 0 实时"
 	}
 	keys := make([]string, 0, len(models))
 	for k := range models {
@@ -1778,7 +1778,7 @@ func (f *floatWin) inflightLine(snap floatSnapshot) string {
 	for _, v := range models {
 		total += v
 	}
-	head := fmtInt64(int64(total)) + " 在飞 · " + shortModel(keys[0])
+	head := fmtInt64(int64(total)) + " 实时 · " + shortModel(keys[0])
 	if len(keys) > 1 {
 		head += " +" + strconv.Itoa(len(keys)-1)
 	}

@@ -52,7 +52,7 @@ type chatStat struct {
 	liveModel bool
 }
 
-// ---------- 在飞模型计数 ----------
+// ---------- 实时模型计数 ----------
 //
 // 「此刻正在跑哪个模型」是概览实时区块要答的问题。账号维度的 in_flight 早就有，
 // 但那是「哪个号在忙」，答不了「在跑什么」。这里按模型名做增减计数：
@@ -85,7 +85,7 @@ func (c *modelCounter) add(model string, delta int) {
 	c.m[model] = n
 }
 
-// snapshot 返回 model → 在飞数的拷贝（按值传出，调用方随便遍历都不影响计数）。
+// snapshot 返回 model → 实时请求数的拷贝（按值传出，调用方随便遍历都不影响计数）。
 func (c *modelCounter) snapshot() map[string]int {
 	out := map[string]int{}
 	if c == nil {
@@ -110,7 +110,7 @@ func newChatStat(now time.Time, body []byte, stream bool) *chatStat {
 		mode = "stream"
 	}
 	st := &chatStat{start: now, model: parseModelFromBody(body), mode: mode, toks: -1}
-	// 在飞模型计数：进入 handler 就登记，done() 时销账。
+	// 实时模型计数：进入 handler 就登记，done() 时销账。
 	// 这是「此刻正在跑哪个模型」的唯一数据源——账号维度的 in_flight 早就有
 	// （/status accounts[].in_flight），但没有模型维度，页面答不了这个问题。
 	if st.model != "" {
