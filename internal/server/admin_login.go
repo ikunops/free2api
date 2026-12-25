@@ -440,6 +440,12 @@ func (h *Handler) adminLoginPoll(w http.ResponseWriter, r *http.Request) {
 	}
 	// 让号池立刻认到这个号（热加载，与 /admin/sources/import 同口径）
 	h.cfg.Pool.RescanAuthDir(dir)
+	// 备注同步进号池状态（凭证文件里的 note 在后续 token 刷新时会被覆盖掉，
+	// 真正的持久化事实源是 state.json）；显式重新登录同时撤销删除抑制。
+	if strings.TrimSpace(sess.Note) != "" {
+		h.cfg.Pool.SetNote(acct.UID, sess.Note)
+	}
+	_ = clearDeletedAccounts(dir, []string{acct.UID})
 	sess.Done = true
 	sess.Account = map[string]any{"uid": acct.UID, "nickname": acct.Nickname, "realm": realm}
 	writeJSON(w, http.StatusOK, map[string]any{"status": "done", "account": sess.Account})

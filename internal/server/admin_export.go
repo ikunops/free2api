@@ -80,8 +80,8 @@ func (h *Handler) adminExport(w http.ResponseWriter, r *http.Request) {
 
 	// 池状态快照（healthy / credential_invalid），按 uid 索引。
 	type poolSnap struct {
-		healthy  bool
-		invalid  bool
+		healthy bool
+		invalid bool
 	}
 	snaps := map[string]poolSnap{}
 	for _, st := range h.cfg.Pool.List() {
@@ -188,6 +188,11 @@ func (h *Handler) adminImport(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeOpenAIError(w, http.StatusBadRequest, "import_failed", "导入失败："+err.Error())
 		return
+	}
+	// 显式导入凭证包：立刻对齐账号池，并撤销这些 UID 的删除抑制（用户明确要重新导入）。
+	if len(res.Imported) > 0 && h.cfg.Pool != nil {
+		h.cfg.Pool.RescanAuthDir(dir)
+		_ = clearDeletedAccounts(dir, res.Imported)
 	}
 
 	// 导入的号可能带 credentialInvalid 标记（导出时是失效的），

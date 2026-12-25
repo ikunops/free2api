@@ -331,6 +331,14 @@ func (r *autosyncRunner) syncOne(kind string, a autosyncAccount) {
 	if a.UID == "" || a.AccessToken == "" {
 		return
 	}
+	// 用户在管理页显式删除过的号：本轮自动同步跳过，避免删完 5 分钟又自动导回来。
+	// 之后重新登录或从「获取源」显式导入会清掉抑制（见 admin_login.go / sources.go）。
+	if isAccountDeleted(r.h.cfg.AuthDir, a.UID) {
+		r.mu.Lock()
+		r.skipped++
+		r.mu.Unlock()
+		return
+	}
 	// 账号级单写者控制面：owner=f2a / f2a_pending / reader 的号绝不能被外部来源覆盖；
 	// 只有 owner=wbsplus 或控制面无记录时才允许同步外部令牌（F2A 只读消费，不抢 Writer）。
 	if r.h.ownership != nil && !r.h.ownership.AcceptExternalSync(a.UID) {

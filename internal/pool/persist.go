@@ -176,6 +176,7 @@ func (p *Pool) applyAccountsLocked(accounts map[string]stateAccount) {
 		// JSON 解码自然忽略——无害遗留，不反推不迁移；成功率 EMA 因子已删。）
 		e := &entry{
 			a:                &auth.Auth{UID: uid}, // placeholder，Add 时会换成完整凭证
+			note:             s.Note,
 			credits:          s.Credits,
 			disabled:         s.Disabled,
 			reason:           s.Reason,
@@ -422,6 +423,7 @@ func (p *Pool) stateOverviewLocked() stateFile {
 		// 与 statusOf（state.go）共用 cooledReasonLocked，保证落盘与查询同口径。
 		coolKind, reason := cooledReasonLocked(e, now)
 		sf.Accounts[uid] = stateAccount{
+			Note:             e.note,
 			Credits:          e.credits,
 			Disabled:         e.disabled,
 			Reason:           reason,

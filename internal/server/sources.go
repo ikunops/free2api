@@ -580,8 +580,10 @@ func (h *Handler) adminSourceImport(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 导入后立刻对齐账号池：管理页看到"已导入 N 个"时，池子已经是新状态。
+	// 显式导入同时撤销这些 UID 的删除抑制（删除后从「获取源」重新导入 = 用户明确要加回来）。
 	if len(res.Imported) > 0 && h.cfg.Pool != nil {
 		h.cfg.Pool.RescanAuthDir(h.cfg.AuthDir)
+		_ = clearDeletedAccounts(h.cfg.AuthDir, res.Imported)
 	}
 	total, healthy, _, _, _ := h.cfg.Pool.CountsDetailed()
 	writeJSON(w, http.StatusOK, map[string]any{

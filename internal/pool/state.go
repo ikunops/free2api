@@ -703,6 +703,7 @@ func (p *Pool) statusOf(uid string, e *entry) Status {
 		Realm:      e.a.Realm(),
 		Producer:   p.producerFor(uid),
 		Nickname:   e.a.Nickname,
+		Note:       e.note,
 		Credits:    e.credits,
 		// 快过期积分子集 + access token 到期：管理页要能回答「余额里有多少快作废」
 		// 与「这号还能用到什么时候」。ExpiresAt 走加锁取值（RefreshToken 会改写它）。

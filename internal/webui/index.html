@@ -2197,6 +2197,9 @@ async function loadCredits(force){
   } catch (e) { S.credits = null; }
   finally { S.creditsBusy = false; }
   render();
+  // 积分明细弹窗开着时，余额刷新后同步重画弹窗内容（否则只有背后的表格变了）。
+  var credDlg = $("#dlgCredits");
+  if (credDlg && credDlg.open) drawCredits();
   if (S.credits && S.credits.refreshing && S.creditsPolls < 6){
     S.creditsPolls += 1;
     setTimeout(function(){ loadCredits(false); }, 3000);
@@ -2795,15 +2798,22 @@ async function recoverOne(uid, trigger){
   await runRecover([{ uid: uid, kind: v.local.kind, nick: v.nick, from: v.local.from, lost: v.login === "relogin" }]);
 }
 
+var noteBusy = false;
 async function saveNote(uid, note){
+  if (noteBusy) return false;
+  noteBusy = true;
   try {
     await api("/admin/accounts/" + encodeURIComponent(uid) + "/note", { method: "POST", body: { note: note } });
     toast("ok", note ? "备注已保存" : "备注已清除", 2600);
     await loadStatus();
     render();
     focusRow(uid);
+    return true;
   } catch (e){
     toast("err", "备注没保存：" + ((e && e.message) || e), 9000);
+    return false;
+  } finally {
+    noteBusy = false;
   }
 }
 
@@ -3418,11 +3428,11 @@ function viewPool(){
     '<div class="chips"><span class="hint" style="margin:0 8px 0 0;align-self:center">客户端</span>' + clientHtml + '</div>' +
     (realmHtml ? '<div class="chips"><span class="hint" style="margin:0 8px 0 0;align-self:center">域</span>' + realmHtml + '</div>' : '') +
     '<div class="chips"><span class="hint" style="margin:0 8px 0 0;align-self:center">来源方式</span>' + chipHtml + '</div>' +
-    '<div class="tablewrap"><table class="ptable"><thead><tr><th style="width:260px">账号</th><th style="width:88px">客户端</th>' +
-    '<th style="width:92px">可用模型</th><th class="num" style="width:88px">积分余额</th>' +
-    '<th style="width:80px">到期</th><th style="width:84px">状态</th>' +
-    '<th class="num" style="width:78px">成功/连败</th>' +
-    '<th style="width:118px">操作</th></tr></thead><tbody>' +
+    '<div class="tablewrap"><table class="ptable"><thead><tr><th style="width:240px">账号</th><th style="width:86px">客户端</th>' +
+    '<th style="width:88px">可用模型</th><th class="num" style="width:84px">积分余额</th>' +
+    '<th style="width:78px">到期</th><th style="width:80px">状态</th>' +
+    '<th class="num" style="width:76px">成功/连败</th>' +
+    '<th style="width:112px">操作</th></tr></thead><tbody>' +
     (rows || '<tr><td colspan="8"><div class="empty">这个筛选下没有账号</div></td></tr>') + '</tbody></table></div>', cooldownBtn);
   return html;
 }
@@ -6647,6 +6657,7 @@ async function actOn(t){
       render(); toast("info", open ? "已展开全部来源分组" : "已收起全部来源分组", 2000); return;
     }
     if (act === "credits-refresh") return loadCredits(true);
+    if (act === "account-delete") return deleteAccount();
     if (act === "reset-cooldowns") return resetCooldowns();
     if (act === "stats-reset") return statsReset();
     if (act === "stats-range") return statsRangeSet(t.getAttribute("data-range"));
@@ -6720,9 +6731,22 @@ document.addEventListener("toggle", function(ev){
 // 之前直接 $("#loginStep1").addEventListener 会拿到 null（dialog 在 script 之后），
 // 初始化整个崩掉 → 导航和内容都不渲染。
 // 同时阻止原生 submit：否则点「生成授权链接」会真提交表单、页面刷新、跳回概览。
-document.addEventListener("submit", function(ev){
+document.addEventListener("submit", async function(ev){
   var f = ev.target;
-  if (!f || f.id !== "loginStep1") return;
+  if (!f) return;
+  if (f.id === "noteForm"){
+    ev.preventDefault();
+    var uid = noteUid, el = $("#noteEdit");
+    var note = el ? String(el.value || "").trim().slice(0, 24) : "";
+    if (!uid){ $("#dlgNote").close(); return; }
+    var ok = await saveNote(uid, note);
+    if (ok){
+      if ($("#dlgNote").open) $("#dlgNote").close();
+      noteUid = "";
+    }
+    return;
+  }
+  if (f.id !== "loginStep1") return;
   ev.preventDefault();
   if (L.busy) return;
   var r = document.querySelector('#loginStep1 input[name="realm"]:checked');
@@ -6943,7 +6967,7 @@ document.addEventListener("click", function(ev){
     <p class="bodyp" id="delBody"></p>
     <p class="hintp">删除后随时可以重新登录，或者从「获取源」再导入一次。</p>
   </div>
-  <div class="dlg-f"><button class="btn" type="button" data-close>取消</button><button class="btn dangerb" type="button" id="delOk">删除账号</button></div>
+  <div class="dlg-f"><button class="btn" type="button" data-close>取消</button><button class="btn dangerb" type="button" id="delOk" data-action="account-delete">删除账号</button></div>
 </dialog>
 
 <dialog id="dlgNote" class="narrow" aria-labelledby="noteTitle">
@@ -6966,7 +6990,7 @@ document.addEventListener("click", function(ev){
   <div class="dlg-b" id="credBody"></div>
   <div class="dlg-f">
     <button class="btn" type="button" data-close>关闭</button>
-    <button class="btn pri" type="button" id="credRefresh">刷新余额</button>
+    <button class="btn pri" type="button" id="credRefresh" data-action="credits-refresh">刷新余额</button>
   </div>
 </dialog>
 

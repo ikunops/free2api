@@ -40,7 +40,9 @@ type Status struct {
 	// 账号不能互相顶替——凭据不同构，互发会被上游当异常流量）。
 	Producer string `json:"producer,omitempty"`
 	Nickname string `json:"nickname,omitempty"`
-	Credits  int64  `json:"credits"`
+	// Note 运维备注（纯展示用，不参与选号）。随 state.json 持久化，token 刷新不丢。
+	Note    string `json:"note,omitempty"`
+	Credits int64  `json:"credits"`
 	// CreditsExpiring 快过期积分子集（credits 的子集，见 entry.creditsExpiring）。
 	// 管理页据此提示「这批积分优先消耗、不用就作废」——只看总量会误判账号余量。
 	CreditsExpiring int64 `json:"credits_expiring"`
@@ -124,6 +126,7 @@ type ModelCostStatus struct {
 
 type entry struct {
 	a       *auth.Auth
+	note    string // 运维备注（见 pool.SetNote），随 state.json 持久化
 	credits int64
 	// creditsExpiring 即将过期（签到时按 expiringSoon 窗口判定）的可用积分子集，
 	// 是 credits 的一部分（credits = creditsExpiring + 长期积分）。选号权重对其
@@ -384,6 +387,7 @@ func (e *entry) fallbackKind(now time.Time) string {
 
 // stateAccount 单个账号的持久化状态（JSON tag 全小写下划线，向后兼容：缺字段零值）。
 type stateAccount struct {
+	Note     string `json:"note,omitempty"`
 	Credits  int64  `json:"credits"`
 	Disabled bool   `json:"disabled"`
 	Reason   string `json:"reason,omitempty"`

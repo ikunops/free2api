@@ -190,7 +190,7 @@ type Handler struct {
 	modelDead *ModelDeadList
 	// owner 刷新所有权判定（owner.go）：账本里有该号 → external（网关不刷），
 	// 否则 free（网关自刷）。运行时动态判定，不落盘到凭证文件。
-	owner     *ownerResolver
+	owner *ownerResolver
 	// ownership 账号级单写者控制面（跨进程共享 ownership.json）。
 	ownership *ownershipStore
 	// wbOKMu/wbOKToken 记录经 F2A 实测可用（billing + 聊天探测都过）的 wb-switch
@@ -282,6 +282,9 @@ func NewHandler(cfg Config) *Handler {
 		h.mux.HandleFunc("POST /admin/accounts/{uid}/revive", h.withAuth(h.adminAccountRevive))
 		// 手动刷新凭证：不必等到临近过期，强制向上游换一次 access_token。
 		h.mux.HandleFunc("POST /admin/accounts/{uid}/refresh", h.withAuth(h.adminAccountRefresh))
+		// 账号备注（写/清，纯展示）与从号池删除账号（删本机凭证文件 + 抑制自动回流）。
+		h.mux.HandleFunc("POST /admin/accounts/{uid}/note", h.withAuth(h.adminAccountNote))
+		h.mux.HandleFunc("DELETE /admin/accounts/{uid}", h.withAuth(h.adminAccountDelete))
 		// 账号级单写者：同机显式把 Writer 交还给 WB-Switch-Plus（写共享控制面 + 最新令牌）。
 		h.mux.HandleFunc("POST /admin/accounts/{uid}/ownership/release", h.withAuth(h.adminOwnershipRelease))
 		// 体检：实测每个账号的凭证是否被上游接受（401/403 → credential_invalid）。
