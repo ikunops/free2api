@@ -120,6 +120,62 @@ func looksLikeHarnessRequest(obj map[string]any) bool {
 	return false
 }
 
+// ZCode（ZCode CLI/桌面客户端）会把自己的身份声明写进 system：
+//   - 首条 system = "You are ZCode, an interactive agent"；
+//   - tools[].description 夹带 "in ZCode" / "ZCode's video input limit" 等文案。
+//
+// 2026-12-24/25 实测：ZCode 走 F2A 调 WorkBuddy CN 时，这几个字面量被上游当成未授权客户端
+// 指纹，账号收到 401 被判登录失效；同一账号换成其它客户端正常。ZCode 的 user 消息里
+// 还大量出现 `.zcode`、`zcode-workspace` 等真实工作区路径，这部分不能改（会破坏工具调用）。
+// 因此只按 system/developer 的精确身份句识别 ZCode，并沿用 Harness 的结构清洗：
+// 删掉 system 身份声明句 + 剥离 tools description/title；user/tool 内容原样保留。
+var zcodeIdentityRe = regexp.MustCompile(`(?i)\byou\s+are\s+zcode\b`)
+
+func looksLikeZCodeRequest(obj map[string]any) bool {
+	if s, ok := obj["instructions"].(string); ok && zcodeIdentityRe.MatchString(s) {
+		return true
+	}
+	msgs, _ := obj["messages"].([]any)
+	for _, raw := range msgs {
+		m, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		role, _ := m["role"].(string)
+		role = strings.ToLower(strings.TrimSpace(role))
+		if role != "system" && role != "developer" {
+			continue
+		}
+		if containsZCodeIdentity(m["content"]) {
+			return true
+		}
+	}
+	return false
+}
+
+// containsZCodeIdentity 只在文本/文本块中匹配 ZCode 身份句，避免误触其它字段。
+func containsZCodeIdentity(v any) bool {
+	switch x := v.(type) {
+	case string:
+		return zcodeIdentityRe.MatchString(x)
+	case []any:
+		for _, item := range x {
+			if containsZCodeIdentity(item) {
+				return true
+			}
+		}
+	case map[string]any:
+		for k, item := range x {
+			if strings.EqualFold(k, "text") || strings.EqualFold(k, "content") {
+				if containsZCodeIdentity(item) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 func containsHarnessMarker(v any) bool {
 	switch x := v.(type) {
 	case string:

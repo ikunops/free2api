@@ -115,8 +115,11 @@ type Config struct {
 		// 每号覆盖优先级：auths 文件 device_token > 本全局值 > DeviceTokenFile（文件兜底）。
 		DeviceToken string `json:"device_token"`
 		// DeviceTokenFile 宿主落盘的 device token 文件路径（可选，空 = 不读文件）。
-		// 读取频率限 5 分钟一次缓存，>1KB 或读失败则忽略（优雅降级不注入）。
+		// 读取频率限 5 分钟一次缓存，>4KB 或读失败则忽略（优雅降级不注入）。
 		DeviceTokenFile string `json:"device_token_file"`
+		// DeviceTokenCmd 动态取 device token 的命令（可选，stdout 输出 token，缓存 5 分钟）。
+		// 本机有官方 WorkBuddyAI（Turing SDK）时配 helper 脚本即可自动续期，免手工落盘。
+		DeviceTokenCmd string `json:"device_token_cmd"`
 		// ClientName 用量归属头 X-Product/X-IDE-Name/X-IDE-Type 的取值。
 		// 空（缺省）= "WorkBuddy"：伪造官方桌面端指纹（X-IDE-* 四头 + X-Agent-Purpose，
 		// 上游用量归因不再出现 client/agentPurpose 为空的网关特征）。

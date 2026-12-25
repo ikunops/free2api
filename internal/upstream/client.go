@@ -358,11 +358,9 @@ const ModelEntitlementReason = "11158 model not allowed for account type"
 // 台账一眼能分清「后端没有」与「已下线」。pool.BlockModelClear 按 "11166" 前缀识别并清除。
 const ModelOfflineReason = "11166 model offline"
 
-
 // ErrRefreshDisabled RefreshDisabled 生效时的返回值：不是失败，是「本实例不刷新」。
 // 调用方据此跳过刷新分支，不把它计入账号错误（不罚号、不冷却）。
 var ErrRefreshDisabled = errors.New("token refresh disabled by config (external owner)")
-
 
 // IsModelBlocked 报告 body 是否是「该后端无此模型」的确定性答复（11102，及智谱
 // 同义的 1211「模型不存在」，以及 WorkBuddy 的 11166「模型已下线」）。
@@ -798,9 +796,14 @@ type Client struct {
 	DeviceToken string
 
 	// DeviceTokenFile 宿主落盘的 device token 文件路径（可选，空 = 不读文件）。
-	// 读取频率限 5 分钟一次缓存（见 device_token.go），>1KB 或读失败则忽略。
-	// 解析优先级：auth.Auth.DeviceToken > DeviceToken（config）> DeviceTokenFile（文件）。
+	// 读取频率限 5 分钟一次缓存（见 device_token.go），>4KB 或读失败则忽略。
+	// 解析优先级：auth.Auth.DeviceToken > DeviceToken（config）> DeviceTokenFile（文件）> DeviceTokenCmd（命令）。
 	DeviceTokenFile string
+
+	// DeviceTokenCmd 动态取 device token 的命令（可选，stdout 输出 token，缓存 5 分钟）。
+	// 用于宿主上有官方 WorkBuddyAI Turing SDK 的场景：F2A 按需调用 helper 现取，
+	// 免手动续期落盘文件（见 device_token.go）。
+	DeviceTokenCmd string
 
 	// ClientName 用量归属头取值（X-Product / X-IDE-Name / X-IDE-Type / X-IDE-Version）。
 	// 空（默认）= "WorkBuddy"：伪造官方桌面端指纹（X-IDE-* 四头 + X-Agent-Purpose，
@@ -852,7 +855,6 @@ type Client struct {
 	// QoderOpenAPIBase Qoder 账户 API base 覆盖（活动/领取）。
 	// 空 = 内置缺省 https://openapi.qoder.com.cn（见 qoder_credit.go）。
 	QoderOpenAPIBase string
-
 
 	// GlobalEnabled 是否启用 global realm 路由（config global.enabled，缺省 true）。
 	// false 即显式逃生门：即使用户 auth 写了 realm=global 也**不**路由到 global base——
@@ -1027,9 +1029,9 @@ func (c *Client) billingBase(a *auth.Auth) string {
 // 统一走 billingJSON 发请求。
 const (
 	billingMeterPath   = "/billing/meter/get-user-resource"    // global 首选（R9：国际版无 /v2 前缀）
-	dailyCheckinPath   = "/billing/meter/daily-checkin"        // global 首选
+	dailyCheckinPath   = "/billing/meter/daily-checkin"        // global fallback（旧路径，官方 5.12.5 实际走 /v2）
 	billingMeterPathV2 = "/v2/billing/meter/get-user-resource" // CN 现状 / global fallback
-	dailyCheckinPathV2 = "/v2/billing/meter/daily-checkin"
+	dailyCheckinPathV2 = "/v2/billing/meter/daily-checkin"     // global 首选（官方桌面端实际路径）
 )
 
 // billingMeterPaths 按 realm 返回 billing/meter 域路径候选序列：
@@ -1044,9 +1046,11 @@ func (c *Client) billingMeterPaths(a *auth.Auth) []string {
 }
 
 // checkinMeterPaths 同上，针对 daily-checkin。
+// 官方 WorkBuddyAI 5.12.5 桌面端实际签到路径是 /v2/billing/meter/daily-checkin；
+// 旧的 /billing/meter/daily-checkin 仅作 404 fallback（12-24/25 实测它直接回 11140）。
 func (c *Client) checkinMeterPaths(a *auth.Auth) []string {
 	if c.globalOn(a) {
-		return []string{dailyCheckinPath, dailyCheckinPathV2}
+		return []string{dailyCheckinPathV2, dailyCheckinPath}
 	}
 	return []string{dailyCheckinPathV2}
 }
@@ -1731,9 +1735,13 @@ func (c *Client) fetchV3Models(a *auth.Auth) ([]ModelInfo, error) {
 // billingMeterJSON 按 realm 候选路径发 billing/meter 域请求，ErrNotFound 时换下一候选路径
 // （global：/billing/meter/* → /v2/billing/meter/*；cn：单路径 /v2/billing/meter/* 现状）。
 func (c *Client) billingMeterJSON(a *auth.Auth, paths []string, method string, body any) (json.RawMessage, error) {
+	return c.billingMeterJSONWithHeaders(a, paths, method, body, c.BillingHeaders)
+}
+
+func (c *Client) billingMeterJSONWithHeaders(a *auth.Auth, paths []string, method string, body any, headers func(*http.Request, *auth.Auth)) (json.RawMessage, error) {
 	var lastErr error
 	for i, p := range paths {
-		data, err := c.billingJSON(a, method, p, body)
+		data, err := c.billingJSONWithHeaders(a, method, p, body, headers)
 		if err != nil {
 			lastErr = err
 			var ue *Error
@@ -2005,7 +2013,7 @@ func packageRemainUsed(a respAccount) (remain, used, size int64) {
 
 // DailyCheckin 执行每日签到。已签到（业务 code 非 0）也返回错误，调用方按 msg 区分。
 func (c *Client) DailyCheckin(a *auth.Auth) error {
-	_, err := c.billingMeterJSON(a, c.checkinMeterPaths(a), http.MethodPost, map[string]any{})
+	_, err := c.billingMeterJSONWithHeaders(a, c.checkinMeterPaths(a), http.MethodPost, map[string]any{}, c.CheckinHeaders)
 	return err
 }
 

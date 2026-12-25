@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -137,11 +138,11 @@ func TestDeviceTokenFromConfigOrFile_Overrides(t *testing.T) {
 	}
 }
 
-// TestDeviceTokenFileTooLarge 文件超过 1KB 时忽略不注入。
+// TestDeviceTokenFileTooLarge 文件超过 4KB 时忽略不注入。
 func TestDeviceTokenFileTooLarge(t *testing.T) {
 	dir := t.TempDir()
 	fp := filepath.Join(dir, "device_token")
-	if err := os.WriteFile(fp, []byte(strings.Repeat("x", 2048)), 0o600); err != nil {
+	if err := os.WriteFile(fp, []byte(strings.Repeat("x", 5000)), 0o600); err != nil {
 		t.Fatalf("write file: %v", err)
 	}
 	save := resetDeviceTokenFileCache(fp)
@@ -150,6 +151,67 @@ func TestDeviceTokenFileTooLarge(t *testing.T) {
 	c := &Client{DeviceTokenFile: fp}
 	if tok := c.resolveDeviceToken(a); tok != "" {
 		t.Errorf("resolveDeviceToken() = %q want empty (file too large)", tok)
+	}
+}
+
+// TestDeviceTokenFileRealLengthAccepted 真实 Turing token ~1.0–1.1KB，旧 1KB 上限会误拒；
+// 4KB 上限下应正常读出注入。
+func TestDeviceTokenFileRealLengthAccepted(t *testing.T) {
+	dir := t.TempDir()
+	fp := filepath.Join(dir, "device_token")
+	want := "v3:" + strings.Repeat("a", 1100)
+	if err := os.WriteFile(fp, []byte(want+"\n"), 0o600); err != nil {
+		t.Fatalf("write file: %v", err)
+	}
+	save := resetDeviceTokenFileCache(fp)
+	defer save()
+	c := &Client{DeviceTokenFile: fp}
+	if got := c.resolveDeviceToken(&auth.Auth{AccessToken: "at", UID: "u1"}); got != want {
+		t.Errorf("resolveDeviceToken len=%d want len=%d", len(got), len(want))
+	}
+}
+
+// TestDeviceTokenCmd 命令型来源：stdout 作为 token，5 分钟内复用缓存。
+func TestDeviceTokenCmd(t *testing.T) {
+	token := "v3:" + strings.Repeat("b", 1100)
+	cmd := `printf '%s' '` + token + `'`
+	if runtime.GOOS == "windows" {
+		// 不用 powershell Write-Output：控制台会按宽度折行，污染 token；cmd echo 原样输出单行。
+		cmd = `echo ` + token
+	}
+	saveCmd := resetDeviceTokenCmdCache(cmd)
+	defer saveCmd()
+	c := &Client{DeviceTokenCmd: cmd}
+	a := &auth.Auth{AccessToken: "at", UID: "u1"}
+	tok1 := c.resolveDeviceToken(a)
+	tok2 := c.resolveDeviceToken(a)
+	if tok1 != token {
+		t.Fatalf("cmd token len=%d want len=%d", len(tok1), len(token))
+	}
+	if tok1 != tok2 {
+		t.Error("5 分钟内应复用缓存 token")
+	}
+}
+
+// resetDeviceTokenCmdCache 清空命令缓存并在测试结束恢复（避免跨测试串扰）。
+func resetDeviceTokenCmdCache(cmd string) (restore func()) {
+	dtCmdCache.mu.Lock()
+	origCmd := dtCmdCache.cmd
+	origTok := dtCmdCache.token
+	origRead := dtCmdCache.readAt
+	dtCmdCache.cmd = ""
+	dtCmdCache.token = ""
+	dtCmdCache.readAt = time.Time{}
+	dtCmdCache.mu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			dtCmdCache.mu.Lock()
+			dtCmdCache.cmd = origCmd
+			dtCmdCache.token = origTok
+			dtCmdCache.readAt = origRead
+			dtCmdCache.mu.Unlock()
+		})
 	}
 }
 

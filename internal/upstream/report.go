@@ -24,6 +24,13 @@ const reportPath = "/v2/report"
 // 与 travel.go 的 growthJSON 对称（growth 域走 chatBase + BillingHeaders；billing 域走 billingBase）。
 // report/checkin 等 billing 端点共用：请求头统一 BillingHeaders，信封与错误语义同 doJSON。
 func (c *Client) billingJSON(a *auth.Auth, method, path string, body any) (json.RawMessage, error) {
+	return c.billingJSONWithHeaders(a, method, path, body, c.BillingHeaders)
+}
+
+// billingJSONWithHeaders 同 billingJSON，但由调用方指定头注入函数。
+// 用于 global 签到：官方 WorkBuddyAI 5.12.5 签到只发 base + UA + X-Device-Token，
+// 不能复用带 X-CodeBuddy-Request/X-Machine-ID/X-Session-ID 的通用 billing 头。
+func (c *Client) billingJSONWithHeaders(a *auth.Auth, method, path string, body any, headers func(*http.Request, *auth.Auth)) (json.RawMessage, error) {
 	var rdr io.Reader
 	if body != nil {
 		raw, err := json.Marshal(body)
@@ -36,7 +43,7 @@ func (c *Client) billingJSON(a *auth.Auth, method, path string, body any) (json.
 	if err != nil {
 		return nil, err
 	}
-	c.BillingHeaders(req, a)
+	headers(req, a)
 	return c.doJSON(req)
 }
 

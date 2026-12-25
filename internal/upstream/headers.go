@@ -47,10 +47,24 @@ func (c *Client) clientVersion() string {
 	return defaultClientVersion
 }
 
-// cliVersion 生效的 CLI 版本：Client.CliVersion 非空则取之，否则内置默认 defaultCliVersion。
+// clientBundledCLIVersions 已知官方桌面版本自带的内置 CLI 版本。
+// 只配 upstream.client_version（如部署里的 5.13.2）而没配 cli_version 时，
+// 不能继续拼接旧默认 CLI/2.161.0——UA 里桌面版本 5.13.2 与 CLI 2.161.0 对不上，
+// 属于非官方组合指纹。按官方安装包 package.json/Resource CLI package.json 对齐。
+var clientBundledCLIVersions = map[string]string{
+	"5.8.4":  "2.161.0",
+	"5.12.5": "2.181.0",
+	"5.13.2": "2.185.0",
+}
+
+// cliVersion 生效的 CLI 版本：Client.CliVersion 显式配置优先；否则按当前
+// client_version 查找官方配套内置 CLI 版本；未知版本回落默认 defaultCliVersion。
 func (c *Client) cliVersion() string {
 	if c != nil && c.CliVersion != "" {
 		return c.CliVersion
+	}
+	if v, ok := clientBundledCLIVersions[c.clientVersion()]; ok {
+		return v
 	}
 	return defaultCliVersion
 }
@@ -111,7 +125,12 @@ func (c *Client) resolveDeviceToken(a *auth.Auth) string {
 		return c.DeviceToken
 	}
 	if c != nil && c.DeviceTokenFile != "" {
-		return readDeviceTokenFile(c.DeviceTokenFile)
+		if tok := readDeviceTokenFile(c.DeviceTokenFile); tok != "" {
+			return tok
+		}
+	}
+	if c != nil && c.DeviceTokenCmd != "" {
+		return readDeviceTokenCmd(c.DeviceTokenCmd)
 	}
 	return ""
 }
@@ -209,9 +228,13 @@ func (c *Client) injectGlobalChatHeaders(req *http.Request, a *auth.Auth) {
 // 复用同值；TraceID 透传入站值（空 = 回落 conversationRequestID）。
 // messageID（消息级，每条独立）由 ChatHeaders 内部生成，无需外部可见。
 type ChatMeta struct {
-	ConversationID        string // X-Conversation-ID：body 提取的入站值，空则不发（透传优先，不伪造）
+	ConversationID        string // X-Conversation-ID：body 提取的入站值，空则按 SessionKey 稳定派生
 	ConversationRequestID string // X-Conversation-Request-ID / X-Root-Request-ID：聚合主键，必发
 	TraceID               string // X-Trace-ID：入站透传值，空则回落 conversationRequestID
+	// SessionKey 会话级稳定键（handler 的 stickyKey/sessKey）：用于稳定派生
+	// X-Conversation-ID 与 acp-connection-id，模拟官方按 session 复用同一连接 ID，
+	// 避免每请求新 UUID 被上游当成异常客户端。空则回退随机 UUIDv7。
+	SessionKey string
 }
 
 // ChatHeaders 在 common 之上加 chat 专属的账号头。
@@ -288,18 +311,33 @@ func (c *Client) injectConversationHeaders(req *http.Request, meta ChatMeta, a *
 		convReqID = session.NewMessageID()
 	}
 	messageID := session.NewMessageID()
+	// 官方 VlmSessionLedger.acquire(sessionId) 按会话只生成一次 acpConnectionId /
+	// conversationId 并跨轮复用。这里用会话级稳定键派生，避免同会话每请求换 UUID
+	// 暴露网关指纹；无会话键时才退回请求级随机 UUIDv7。
+	sessionKey := meta.SessionKey
+	if sessionKey == "" {
+		sessionKey = meta.ConversationID
+	}
 	// X-Conversation-ID 是官方渠道校验的一项，缺省必须补 UUIDv7 带连字符形态。
 	// 入站有 conversationId 时仍原样透传，保持既有语义。
 	convID := meta.ConversationID
 	if convID == "" {
-		convID = session.NewUUIDv7()
+		if sessionKey != "" {
+			convID = session.UUIDForKey("conv|" + sessionKey)
+		} else {
+			convID = session.NewUUIDv7()
+		}
 	}
 	req.Header.Set("X-Conversation-ID", convID)
 	req.Header.Set("X-Conversation-Request-ID", convReqID)
 	// 官方 5.13.2 applyGatewayHeaders 还会发 acp-connection-id（每条连接一个 UUID）。
 	// 缺这组渠道头时 /v2/chat/completions 会回 400 11128 "Illegal API invocation
 	// from an unapproved channel"，连续命中还会触发会话风控吊销。
-	req.Header.Set("acp-connection-id", session.NewUUIDv7())
+	if sessionKey != "" {
+		req.Header.Set("acp-connection-id", session.UUIDForKey("acp|"+sessionKey))
+	} else {
+		req.Header.Set("acp-connection-id", session.NewUUIDv7())
+	}
 	req.Header.Set("X-Conversation-Message-ID", messageID)
 	req.Header.Set("X-Request-ID", messageID)
 	req.Header.Set("X-Root-Request-ID", convReqID)
@@ -413,13 +451,24 @@ func ExtractClientIP(r *http.Request) string {
 //     （官方 banner/check-in 显式覆写 UA 的形态，不带 CLI 段）；
 //  3. 显式 client_name="SaaS" → 不设置（Go 客户端自带默认 UA，还原旧行为）。
 func (c *Client) BillingHeaders(req *http.Request, a *auth.Auth) {
+	c.billingBaseHeaders(req, a)
+	c.injectCodeBuddyRequest(req)
+	// Accept-Language 按 realm 切（D5）：billing 域未走 CommonHeaders，单独注入。
+	req.Header.Set("Accept-Language", acceptLanguageFor(a))
+	// 账号级设备/会话头：billing 域不走 CommonHeaders，必须在这里补齐
+	// X-Machine-ID / X-Session-ID，否则签到/余额请求缺少官方客户端设备指纹，
+	// 容易被上游按异常客户端触发 11140 安全拦截。
+	c.injectAccountStableHeaders(req, a)
+	// 设备风控头：billing 域（report/travel/balance/checkin）同样注入（见 resolveDeviceToken）。
+	c.injectDeviceToken(req, a)
+}
+
+// billingBaseHeaders 注入官方 billing 基础头（Authorization/Accept/Content-Type/UA/账号标识）。
+func (c *Client) billingBaseHeaders(req *http.Request, a *auth.Auth) {
 	// AccessToken 加锁快照（同 ChatHeaders：keepalive 可在 a.mu 内改写）。
 	req.Header.Set("Authorization", "Bearer "+a.AccessTokenValue())
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("Content-Type", "application/json")
-	c.injectCodeBuddyRequest(req)
-	// Accept-Language 按 realm 切（D5）：billing 域未走 CommonHeaders，单独注入。
-	req.Header.Set("Accept-Language", acceptLanguageFor(a))
 	if c != nil && c.UserAgent != "" {
 		req.Header.Set("User-Agent", c.UserAgent)
 	} else if ua := c.billingUA(); ua != "" {
@@ -435,11 +484,22 @@ func (c *Client) BillingHeaders(req *http.Request, a *auth.Auth) {
 	if d := a.DomainValue(); d != "" {
 		req.Header.Set("X-Domain", d)
 	}
-	// 账号级设备/会话头：billing 域不走 CommonHeaders，必须在这里补齐
-	// X-Machine-ID / X-Session-ID，否则签到/余额请求缺少官方客户端设备指纹，
-	// 容易被上游按异常客户端触发 11140 安全拦截。
-	c.injectAccountStableHeaders(req, a)
-	// 设备风控头：billing 域（report/travel/balance/checkin）同样注入（见 resolveDeviceToken）。
+}
+
+// CheckinHeaders 每日签到请求头。
+// global（workbuddy.ai）对齐官方 WorkBuddyAI 5.12.5 桌面端：
+// 仅 base 头 + UA + X-Device-Token，不额外带 X-CodeBuddy-Request / X-Machine-ID /
+// X-Session-ID / Accept-Language，避免与官方客户端指纹不一致被 11140 拦截。
+// CN 域保持原有 BillingHeaders 不变。
+func (c *Client) CheckinHeaders(req *http.Request, a *auth.Auth) {
+	if !c.globalOn(a) {
+		c.BillingHeaders(req, a)
+		return
+	}
+	c.billingBaseHeaders(req, a)
+	// 官方 checkin 会把桌面端 Electron UA 覆盖到请求上（workbuddy-ai/<ver>），
+	// 不是 billing 使用的单段 WorkBuddy/<ver>；这里对齐 Electron 版 UA。
+	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) workbuddy-ai/"+c.clientVersion()+" Chrome/138.0.7204.251 Electron/37.5.1 Safari/537.36")
 	c.injectDeviceToken(req, a)
 }
 

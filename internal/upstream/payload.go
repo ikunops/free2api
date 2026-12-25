@@ -86,15 +86,18 @@ func PrepareBodyOptWithEffortsAndDefault(src []byte, sanitize bool, efforts map[
 	backfillReasoningContent(obj)
 	if sanitize {
 		harnessRequest := looksLikeHarnessRequest(obj)
+		// ZCode 的 system 身份句 / 工具描述同样携带未授权客户端指纹（会触发 401 判失效），
+		// 与 Harness 同口径做结构清洗；只按 system 精确身份句识别，不扫 user 里的 .zcode 路径。
+		stripClientIdentity := harnessRequest || looksLikeZCodeRequest(obj)
 		if msgs, ok := obj["messages"].([]any); ok {
 			sanitizeMessages(msgs)
-			if harnessRequest {
+			if stripClientIdentity {
 				if filtered, changed := filterSystemIdentityMessages(msgs); changed {
 					obj["messages"] = filtered
 				}
 			}
 		}
-		sanitizeToolSchemas(obj, harnessRequest)
+		sanitizeToolSchemas(obj, stripClientIdentity)
 	}
 	out, err := json.Marshal(obj)
 	if err != nil {

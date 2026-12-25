@@ -77,6 +77,23 @@ func RequestIDForKey(key string) string {
 	return hex.EncodeToString(sum[:16])
 }
 
+// UUIDForKey 返回会话键的稳定 UUIDv7 形态标识（带连字符 36 字符，version=7、
+// variant=RFC4122）。官方客户端按 session 生成一次 acp-connection-id /
+// X-Conversation-ID 并在同会话内复用；之前每个出站请求 random UUIDv7，
+// 同一会话会被后台当成无数新连接，属于非官方客户端指纹。
+// 空 key 回落 NewUUIDv7（请求级独立）；同 key 进程内恒同值。
+func UUIDForKey(key string) string {
+	if key == "" {
+		return NewUUIDv7()
+	}
+	sum := sha256.Sum256([]byte(deriveSalt + "|uuid|" + key))
+	b := sum[:16]
+	b[6] = (b[6] & 0x0f) | 0x70 // version 7
+	b[8] = (b[8] & 0x3f) | 0x80 // variant RFC 4122
+	h := hex.EncodeToString(b)
+	return h[0:8] + "-" + h[8:12] + "-" + h[12:16] + "-" + h[16:20] + "-" + h[20:32]
+}
+
 // TurnKey 派生「对话轮级」聚合键：body 里**最后一条** role=="user" 消息的
 // 「序号 + 文本」。
 //
